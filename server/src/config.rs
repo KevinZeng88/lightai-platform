@@ -12,6 +12,8 @@ pub struct Config {
     pub password_policy: crate::repository::PasswordPolicy,
     pub session_policy: crate::repository::SessionPolicy,
     pub log_policy: crate::platform_log::LogPolicy,
+    pub log_file: String,
+    pub log_append: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +45,8 @@ impl Default for Config {
             password_policy: crate::repository::PasswordPolicy::default(),
             session_policy: crate::repository::SessionPolicy::default(),
             log_policy: crate::platform_log::LogPolicy::default(),
+            log_file: "lightai-server.log".to_string(),
+            log_append: true,
         }
     }
 }
@@ -155,17 +159,25 @@ impl Config {
                 }
             }
         }
-        if let Some(logs) = file_config.logs {
+        if let Some(logs) = file_config.logging {
             if let Some(value) = logs.dir {
                 config.log_policy.log_dir = value;
             }
             if let Some(value) = logs.level {
                 config.log_policy.log_level = value;
             }
-            if let Some(value) = logs.max_file_bytes {
-                config.log_policy.log_max_file_bytes = value;
+            if let Some(value) = logs.file {
+                crate::platform_log::validate_log_file_name(&value)?;
+                config.log_file = value.clone();
+                config.log_policy.log_file = value;
             }
-            if let Some(value) = logs.retention_files {
+            if let Some(value) = logs.append {
+                config.log_append = value;
+            }
+            if let Some(value) = logs.max_size_mb {
+                config.log_policy.log_max_file_bytes = value.saturating_mul(1024 * 1024);
+            }
+            if let Some(value) = logs.max_files {
                 config.log_policy.log_retention_files = value;
             }
             if let Some(value) = logs.retention_days {
@@ -201,7 +213,7 @@ struct FileConfig {
     web: Option<WebSection>,
     metrics: Option<MetricsSection>,
     auth: Option<AuthSection>,
-    logs: Option<LogsSection>,
+    logging: Option<LogsSection>,
     https: Option<HttpsSection>,
     http: Option<HttpSection>,
     setup_token: Option<String>,
@@ -277,7 +289,9 @@ struct SessionSection {
 struct LogsSection {
     dir: Option<String>,
     level: Option<String>,
-    max_file_bytes: Option<u64>,
-    retention_files: Option<usize>,
+    file: Option<String>,
+    append: Option<bool>,
+    max_size_mb: Option<u64>,
+    max_files: Option<usize>,
     retention_days: Option<u64>,
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -9,7 +10,10 @@ use crate::config::Config;
 use crate::gpu;
 use crate::managed_process;
 use crate::metrics::MetricsCollector;
-use crate::models::{AgentConfig, HeartbeatRequest, RegisterRequest};
+use crate::models::{
+    AgentRuntimeConfig, EffectiveGpuCollectorsConfig, EffectiveLoggingConfig,
+    EffectiveRuntimeConfig, HeartbeatRequest, RegisterRequest,
+};
 use crate::platform_log::{self, LogPolicy};
 use crate::state::{self, AgentState};
 
@@ -24,7 +28,9 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
         let sleep_secs = match run_once(&config, &snapshot, &mut metrics_collector).await {
             Ok((next_config, new_registry, fetched_registry)) => {
                 let mut runtime = runtime_config.write().await;
-                runtime.apply_server_config(next_config);
+                if let Err(error) = runtime.apply_server_config(next_config) {
+                    tracing::warn!(error = %error, "runtime_config_apply_failed");
+                }
                 // Prefer the dedicated fetch result (freshest), fall back to
                 // heartbeat response registry.
                 let merged_registry =
@@ -52,10 +58,11 @@ async fn run_once(
     runtime_config: &RuntimeConfig,
     metrics_collector: &mut MetricsCollector,
 ) -> anyhow::Result<(
-    Option<AgentConfig>,
+    Option<AgentRuntimeConfig>,
     Option<Vec<crate::collector::registry::RegistryEntry>>,
     Option<Vec<crate::collector::registry::RegistryEntry>>,
 )> {
+    let heartbeat_started = std::time::Instant::now();
     let client = ServerClient::new(
         config.server_url.clone(),
         config.ca_cert_path.as_deref(),
@@ -126,12 +133,11 @@ async fn run_once(
     // Build collector config with the freshly-fetched registry.
     let mut collector_cfg = runtime_config.to_collector_config();
     collector_cfg.collector_registry = fetched_registry.clone();
-    let (gpus, collector_errors) = gpu::collect_gpus(&collector_cfg).await;
-    let collector_status = gpu::compute_collector_status(
-        runtime_config.collector_root.as_deref(),
-        &collector_errors,
-        &gpus,
-    );
+    let report = gpu::collect_gpus_report(&collector_cfg).await;
+    let collector_status = report.status;
+    let gpus = report.gpus;
+    let mut collector_errors = report.errors;
+    collector_errors.extend(report.diagnostics);
 
     // Enhance collector_errors with registry match details when relevant.
     let collector_errors = enhance_collector_errors(collector_errors, &fetched_registry);
@@ -187,7 +193,7 @@ async fn run_once(
         gpus,
         collector_errors,
         collector_status: collector_status.as_str().to_string(),
-        agent_config: runtime_config.to_agent_config(),
+        effective_runtime_config: runtime_config.to_effective_runtime_config(),
         managed_instances,
     };
 
@@ -197,8 +203,8 @@ async fn run_once(
             if !response.collector_registry.is_empty() {
                 new_registry = Some(response.collector_registry);
             }
-            if let Some(ref agent_config) = response.agent_config {
-                if agent_config.config_version
+            if let Some(ref desired) = response.desired_runtime_config {
+                if desired.config_version
                     > runtime_config
                         .last_config_updated_at
                         .map_or(0, |_| runtime_config.config_version)
@@ -209,14 +215,26 @@ async fn run_once(
                         "info",
                         &format!(
                             "Agent config updated config_version={}",
-                            agent_config.config_version
+                            desired.config_version
                         ),
                     )
                     .await;
                 }
             }
+            tracing::debug!(
+                node_id = %agent_state.node_id,
+                local_config_version = runtime_config.config_version,
+                server_config_version = response
+                    .desired_runtime_config
+                    .as_ref()
+                    .map(|config| config.config_version),
+                config_update_returned = response.desired_runtime_config.is_some(),
+                gpu_device_count = request.gpus.len(),
+                duration_ms = heartbeat_started.elapsed().as_millis(),
+                "heartbeat_success"
+            );
             Ok((
-                response.agent_config.or(next_config),
+                response.desired_runtime_config.or(next_config),
                 new_registry,
                 Some(fetched_registry),
             ))
@@ -243,12 +261,18 @@ async fn run_once(
                 Some(response.collector_registry)
             };
             Ok((
-                response.agent_config.or(next_config),
+                response.desired_runtime_config.or(next_config),
                 registry,
                 Some(fetched_registry),
             ))
         }
         Err(error) => {
+            tracing::warn!(
+                node_id = %agent_state.node_id,
+                duration_ms = heartbeat_started.elapsed().as_millis(),
+                error = %platform_log::sanitize_summary(&error.to_string(), 500),
+                "heartbeat_failed"
+            );
             let _ = platform_log::append(
                 &runtime_config.log_policy,
                 "lightai-agent.log",
@@ -263,10 +287,16 @@ async fn run_once(
 
 struct RegisteredAgent {
     state: AgentState,
-    agent_config: AgentConfig,
+    agent_config: AgentRuntimeConfig,
 }
 
 async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<RegisteredAgent> {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        server_url = %config.server_url,
+        node_name = %config.node_name,
+        "register_start"
+    );
     let response = client
         .register(&RegisterRequest {
             name: config.node_name.clone(),
@@ -282,6 +312,11 @@ async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<Regi
         agent_token: response.agent_token.clone(),
     };
     state::save(&config.state_path, &state).await?;
+    tracing::info!(
+        node_id = %response.node_id,
+        duration_ms = started.elapsed().as_millis(),
+        "register_success"
+    );
     let _ = platform_log::append(
         &LogPolicy::default(),
         "lightai-agent.log",
@@ -291,11 +326,13 @@ async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<Regi
     .await;
     Ok(RegisteredAgent {
         state,
-        agent_config: response.agent_config.unwrap_or_else(|| AgentConfig {
-            config_version: 0,
-            heartbeat_interval_secs: response.heartbeat_interval_secs,
-            ..AgentConfig::default()
-        }),
+        agent_config: response
+            .desired_runtime_config
+            .unwrap_or_else(|| AgentRuntimeConfig {
+                config_version: 0,
+                heartbeat_interval_secs: response.heartbeat_interval_secs,
+                ..AgentRuntimeConfig::default()
+            }),
     })
 }
 
@@ -310,6 +347,8 @@ pub fn next_interval_secs(
 pub struct RuntimeConfig {
     pub config_version: i64,
     pub heartbeat_interval_secs: u64,
+    pub task_poll_interval_secs: u64,
+    pub config_refresh_interval_secs: u64,
     pub metrics_sample_interval_secs: u64,
     pub command_timeout_secs: u64,
     pub environment_check_timeout_secs: u64,
@@ -320,8 +359,15 @@ pub struct RuntimeConfig {
     pub collector_mode: String,
     pub collector_enabled: Vec<String>,
     pub collector_disabled: Vec<String>,
+    pub collector_env: BTreeMap<String, BTreeMap<String, String>>,
     pub collector_registry: Vec<crate::collector::registry::RegistryEntry>,
     pub log_policy: LogPolicy,
+    pub log_file: String,
+    pub log_append: bool,
+    pub source: String,
+    pub applied_status: String,
+    pub requires_restart_fields: Vec<String>,
+    pub last_apply_error: Option<String>,
     pub last_config_updated_at: Option<i64>,
 }
 
@@ -330,6 +376,8 @@ impl RuntimeConfig {
         Self {
             config_version: 0,
             heartbeat_interval_secs: 15,
+            task_poll_interval_secs: 15,
+            config_refresh_interval_secs: 60,
             metrics_sample_interval_secs: 15,
             command_timeout_secs: 5,
             environment_check_timeout_secs: 5,
@@ -340,8 +388,15 @@ impl RuntimeConfig {
             collector_mode: "explicit".to_string(),
             collector_enabled: Vec::new(),
             collector_disabled: Vec::new(),
+            collector_env: BTreeMap::new(),
             collector_registry: Vec::new(),
             log_policy: LogPolicy::default(),
+            log_file: crate::platform_log::AGENT_SERVICE_LOG_FILE.to_string(),
+            log_append: true,
+            source: "local".to_string(),
+            applied_status: "local".to_string(),
+            requires_restart_fields: Vec::new(),
+            last_apply_error: None,
             last_config_updated_at: None,
         }
     }
@@ -352,40 +407,119 @@ impl RuntimeConfig {
         cfg.collector_mode = config.collector_mode.clone();
         cfg.collector_enabled = config.collector_enabled.clone();
         cfg.collector_disabled = config.collector_disabled.clone();
+        cfg.collector_env = config.collector_env.clone();
+        cfg.log_policy = config.log_policy.clone();
+        cfg.log_file = config.log_file.clone();
+        cfg.log_append = config.log_append;
         cfg
     }
 
-    pub fn apply_server_config(&mut self, config: Option<AgentConfig>) {
+    pub fn apply_server_config(
+        &mut self,
+        config: Option<AgentRuntimeConfig>,
+    ) -> anyhow::Result<()> {
         let Some(config) = config else {
-            return;
+            return Ok(());
         };
-        if config.config_version >= self.config_version {
-            self.config_version = config.config_version;
-            self.heartbeat_interval_secs = config.heartbeat_interval_secs;
-            self.metrics_sample_interval_secs = config.metrics_sample_interval_secs;
-            self.command_timeout_secs = config.command_timeout_secs;
-            self.environment_check_timeout_secs = config.environment_check_timeout_secs;
-            self.allowed_model_dirs = config.allowed_model_dirs;
-            self.collector_timeout_secs = config.collector_timeout_secs;
-            self.collector_max_output_bytes = config.collector_max_output_bytes;
-            self.log_policy = config.log_policy;
-            self.last_config_updated_at = config.last_config_updated_at;
+        if config.config_version < self.config_version {
+            return Ok(());
         }
+        let old_version = self.config_version;
+        let heartbeat_changed = self.heartbeat_interval_secs != config.heartbeat_interval_secs;
+        let task_poll_changed = self.task_poll_interval_secs != config.task_poll_interval_secs;
+        let logging_changed = self.log_policy.log_level != config.logging.level
+            || self.log_policy.log_max_file_bytes != config.logging.max_size_mb * 1024 * 1024
+            || self.log_policy.log_retention_days != config.logging.retention_days
+            || self.log_policy.log_retention_files != config.logging.max_files;
+        let collectors_changed = self.collector_mode != config.gpu_collectors.mode
+            || self.collector_enabled != config.gpu_collectors.enabled
+            || self.collector_disabled != config.gpu_collectors.disabled
+            || self.collector_env != config.gpu_collectors.env;
+        if let Err(error) = config.validate() {
+            self.applied_status = "failed".to_string();
+            self.last_apply_error = Some(crate::platform_log::sanitize_summary(
+                &error.to_string(),
+                500,
+            ));
+            return Err(error);
+        }
+        crate::platform_log::reload_level(&config.logging.level)?;
+
+        self.config_version = config.config_version;
+        self.heartbeat_interval_secs = config.heartbeat_interval_secs;
+        self.task_poll_interval_secs = config.task_poll_interval_secs;
+        self.config_refresh_interval_secs = config.config_refresh_interval_secs;
+        self.metrics_sample_interval_secs = config.metrics_sample_interval_secs;
+        self.command_timeout_secs = config.command_timeout_secs;
+        self.environment_check_timeout_secs = config.environment_check_timeout_secs;
+        self.allowed_model_dirs = config.allowed_model_dirs;
+        self.collector_timeout_secs = config.collector_timeout_secs;
+        self.collector_max_output_bytes = config.collector_max_output_bytes;
+        self.log_policy.log_level = config.logging.level;
+        self.log_policy.log_max_file_bytes = config.logging.max_size_mb * 1024 * 1024;
+        self.log_policy.log_retention_days = config.logging.retention_days;
+        self.log_policy.log_retention_files = config.logging.max_files;
+        self.collector_mode = config.gpu_collectors.mode;
+        self.collector_enabled = config.gpu_collectors.enabled;
+        self.collector_disabled = config.gpu_collectors.disabled;
+        self.collector_env = config.gpu_collectors.env;
+        self.last_config_updated_at = config.last_config_updated_at;
+        self.source = "server".to_string();
+        self.applied_status = "applied".to_string();
+        self.requires_restart_fields.clear();
+        self.last_apply_error = None;
+        tracing::info!(
+            old_config_version = old_version,
+            new_config_version = self.config_version,
+            heartbeat_changed,
+            task_poll_changed,
+            logging_changed,
+            gpu_collectors_changed = collectors_changed,
+            enabled = ?self.collector_enabled,
+            disabled = ?self.collector_disabled,
+            env_keys = ?self.collector_env.iter().map(|(id, env)| (id, env.keys().cloned().collect::<Vec<_>>())).collect::<Vec<_>>(),
+            applied_status = %self.applied_status,
+            "runtime_config_applied"
+        );
+        Ok(())
     }
 
-    pub fn to_agent_config(&self) -> AgentConfig {
-        AgentConfig {
+    pub fn to_effective_runtime_config(&self) -> EffectiveRuntimeConfig {
+        EffectiveRuntimeConfig {
             config_version: self.config_version,
+            source: self.source.clone(),
+            applied_status: self.applied_status.clone(),
+            requires_restart_fields: self.requires_restart_fields.clone(),
+            last_apply_error: self.last_apply_error.clone(),
             heartbeat_interval_secs: self.heartbeat_interval_secs,
+            task_poll_interval_secs: self.task_poll_interval_secs,
+            config_refresh_interval_secs: self.config_refresh_interval_secs,
             metrics_sample_interval_secs: self.metrics_sample_interval_secs,
-            task_poll_interval_secs: 15,
-            config_refresh_interval_secs: 60,
             command_timeout_secs: self.command_timeout_secs,
             environment_check_timeout_secs: self.environment_check_timeout_secs,
             allowed_model_dirs: self.allowed_model_dirs.clone(),
             collector_timeout_secs: self.collector_timeout_secs,
             collector_max_output_bytes: self.collector_max_output_bytes,
-            log_policy: self.log_policy.clone(),
+            logging: EffectiveLoggingConfig {
+                level: self.log_policy.log_level.clone(),
+                max_size_mb: self.log_policy.log_max_file_bytes / (1024 * 1024),
+                retention_days: self.log_policy.log_retention_days,
+                max_files: self.log_policy.log_retention_files,
+                dir: self.log_policy.log_dir.clone(),
+                file: self.log_file.clone(),
+                append: self.log_append,
+            },
+            gpu_collectors: EffectiveGpuCollectorsConfig {
+                root: self.collector_root.clone(),
+                mode: self.collector_mode.clone(),
+                enabled: self.collector_enabled.clone(),
+                disabled: self.collector_disabled.clone(),
+                env_keys: self
+                    .collector_env
+                    .iter()
+                    .map(|(id, env)| (id.clone(), env.keys().cloned().collect()))
+                    .collect(),
+            },
             last_config_updated_at: self.last_config_updated_at,
         }
     }
@@ -396,6 +530,7 @@ impl RuntimeConfig {
             collector_mode: self.collector_mode.clone(),
             collector_enabled: self.collector_enabled.clone(),
             collector_disabled: self.collector_disabled.clone(),
+            collector_env: self.collector_env.clone(),
             collector_registry: self.collector_registry.clone(),
             collector_timeout_secs: self.collector_timeout_secs,
             collector_max_output_bytes: self.collector_max_output_bytes,

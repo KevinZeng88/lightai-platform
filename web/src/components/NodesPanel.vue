@@ -69,13 +69,13 @@
         <template #default="{ row }">{{ formatTime(row.last_heartbeat_at) }}</template>
       </el-table-column>
       <el-table-column label="心跳间隔" width="110">
-        <template #default="{ row }">{{ row.agent_config?.heartbeat_interval_secs ?? '-' }}s</template>
+        <template #default="{ row }">{{ row.effective_runtime_config?.heartbeat_interval_secs ?? '-' }}s</template>
       </el-table-column>
       <el-table-column label="采样间隔" width="110">
-        <template #default="{ row }">{{ row.agent_config?.metrics_sample_interval_secs ?? '-' }}s</template>
+        <template #default="{ row }">{{ row.effective_runtime_config?.metrics_sample_interval_secs ?? '-' }}s</template>
       </el-table-column>
       <el-table-column label="配置版本" width="110">
-        <template #default="{ row }">{{ row.effective_agent_config.config_version }}</template>
+        <template #default="{ row }">{{ row.desired_runtime_config.config_version }}</template>
       </el-table-column>
       <el-table-column label="同步状态" width="110">
         <template #default="{ row }">
@@ -96,11 +96,11 @@
     <div class="detail-grid">
       <div>
         <span class="muted">Server 生效版本</span>
-        <p>{{ selectedNode.effective_agent_config.config_version }}</p>
+        <p>{{ selectedNode.desired_runtime_config.config_version }}</p>
       </div>
       <div>
         <span class="muted">Agent 上报版本</span>
-        <p>{{ selectedNode.agent_config?.config_version ?? '-' }}</p>
+        <p>{{ selectedNode.effective_runtime_config?.config_version ?? '-' }}</p>
       </div>
       <div>
         <span class="muted">同步状态</span>
@@ -108,19 +108,19 @@
       </div>
       <div>
         <span class="muted">心跳 / 采样</span>
-        <p>{{ selectedNode.effective_agent_config.heartbeat_interval_secs }}s / {{ selectedNode.effective_agent_config.metrics_sample_interval_secs }}s</p>
+        <p>{{ selectedNode.desired_runtime_config.heartbeat_interval_secs }}s / {{ selectedNode.desired_runtime_config.metrics_sample_interval_secs }}s</p>
       </div>
       <div>
         <span class="muted">命令 / 环境检查超时</span>
-        <p>{{ selectedNode.effective_agent_config.command_timeout_secs }}s / {{ selectedNode.effective_agent_config.environment_check_timeout_secs }}s</p>
+        <p>{{ selectedNode.desired_runtime_config.command_timeout_secs }}s / {{ selectedNode.desired_runtime_config.environment_check_timeout_secs }}s</p>
       </div>
       <div>
         <span class="muted">采集超时 / 输出上限</span>
-        <p>{{ selectedNode.effective_agent_config.collector_timeout_secs }}s / {{ formatBytes(selectedNode.effective_agent_config.collector_max_output_bytes) }}</p>
+        <p>{{ selectedNode.desired_runtime_config.collector_timeout_secs }}s / {{ formatBytes(selectedNode.desired_runtime_config.collector_max_output_bytes) }}</p>
       </div>
       <div class="wide-detail">
         <span class="muted">Allowed dirs</span>
-        <p>{{ selectedNode.effective_agent_config.allowed_model_dirs.join(', ') || '未配置，物理删除会被拒绝' }}</p>
+        <p>{{ selectedNode.desired_runtime_config.allowed_model_dirs.join(', ') || '未配置，物理删除会被拒绝' }}</p>
       </div>
     </div>
     <el-alert

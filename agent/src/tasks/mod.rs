@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::gateway_supervisor::{self, GatewayProcessSpec};
 use crate::heartbeat::RuntimeConfig;
 use crate::managed_process;
-use crate::models::{AgentConfig, AgentTaskPollRequest, AgentTaskResultRequest};
+use crate::models::{AgentRuntimeConfig, AgentTaskPollRequest, AgentTaskResultRequest};
 use crate::platform_log::{self, LogPolicy, AGENT_SERVICE_LOG_FILE};
 use crate::state::{self, AgentState};
 pub use cleanup::cleanup_model_file;
@@ -90,26 +90,29 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                     gateway_supervisor::gateway_state_path_from_agent_state_path(
                         &config.state_path,
                     );
-                match run_once(
-                    &client,
-                    &agent_state.agent_token,
-                    &agent_state,
-                    &allowed_model_dirs,
+                match run_once(RunOnceContext {
+                    client: &client,
+                    token: &agent_state.agent_token,
+                    state: &agent_state,
+                    allowed_model_dirs: &allowed_model_dirs,
                     current_config_version,
-                    Some(&managed_store_path),
-                    Some(&gateway_state_path),
-                    &log_policy,
-                )
+                    managed_store_path: Some(&managed_store_path),
+                    gateway_state_path: Some(&gateway_state_path),
+                    log_policy: &log_policy,
+                })
                 .await
                 {
                     Ok(next_config) => {
                         if let Some(next_config) = next_config {
-                            runtime_config
+                            if let Err(error) = runtime_config
                                 .write()
                                 .await
-                                .apply_server_config(Some(next_config));
+                                .apply_server_config(Some(next_config))
+                            {
+                                tracing::warn!(error = %error, "task_poll_runtime_config_apply_failed");
+                            }
                         }
-                        0
+                        runtime_config.read().await.task_poll_interval_secs
                     }
                     Err(error) => {
                         tracing::warn!(%error, "agent task long poll failed");
@@ -129,16 +132,30 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
     }
 }
 
-pub async fn run_once(
-    client: &ServerClient,
-    token: &str,
-    state: &AgentState,
-    allowed_model_dirs: &[String],
-    current_config_version: i64,
-    managed_store_path: Option<&Path>,
-    gateway_state_path: Option<&Path>,
-    log_policy: &LogPolicy,
-) -> anyhow::Result<Option<AgentConfig>> {
+pub struct RunOnceContext<'a> {
+    pub client: &'a ServerClient,
+    pub token: &'a str,
+    pub state: &'a AgentState,
+    pub allowed_model_dirs: &'a [String],
+    pub current_config_version: i64,
+    pub managed_store_path: Option<&'a Path>,
+    pub gateway_state_path: Option<&'a Path>,
+    pub log_policy: &'a LogPolicy,
+}
+
+pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<AgentRuntimeConfig>> {
+    let poll_started = std::time::Instant::now();
+    let RunOnceContext {
+        client,
+        token,
+        state,
+        allowed_model_dirs,
+        current_config_version,
+        managed_store_path,
+        gateway_state_path,
+        log_policy,
+    } = context;
+
     let response = client
         .poll_task(
             token,
@@ -148,7 +165,13 @@ pub async fn run_once(
             },
         )
         .await?;
-    let next_config = response.agent_config;
+    tracing::debug!(
+        node_id = %state.node_id,
+        task_count = usize::from(response.task.is_some()),
+        duration_ms = poll_started.elapsed().as_millis(),
+        "task_poll_success"
+    );
+    let next_config = response.desired_runtime_config;
     let Some(task) = response.task else {
         return Ok(next_config);
     };
@@ -160,6 +183,9 @@ pub async fn run_once(
         &format!("Agent starting task task_id={} kind={}", task.id, task.kind),
     )
     .await;
+    let task_started = std::time::Instant::now();
+    let task_id = task.id.clone();
+    let task_type = task.kind.clone();
 
     let (status, result) = match task.kind.as_str() {
         "verify_model_file" => {
@@ -435,11 +461,18 @@ pub async fn run_once(
             &task.id,
             &AgentTaskResultRequest {
                 node_id: state.node_id.clone(),
-                status,
+                status: status.clone(),
                 result,
             },
         )
         .await?;
+    tracing::info!(
+        task_id = %task_id,
+        task_type = %task_type,
+        final_status = %status,
+        duration_ms = task_started.elapsed().as_millis(),
+        "task_completed"
+    );
     Ok(next_config)
 }
 

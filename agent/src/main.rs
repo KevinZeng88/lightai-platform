@@ -8,6 +8,7 @@ use lightai_agent::{
     collector, config::Config, heartbeat, managed_process, platform_log, routes, tasks,
 };
 use tokio::sync::RwLock;
+use tracing_subscriber::prelude::*;
 
 const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -119,23 +120,40 @@ async fn main() -> anyhow::Result<()> {
 
     // ── Normal Agent startup ──
 
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_ansi(false)
-        .init();
-
     let (config, source) = Config::load_with_priority(cli_config_path.as_deref())?;
-    let default_log_policy = platform_log::LogPolicy::default();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.log_policy.log_level));
+    let (filter_layer, filter_handle) = tracing_subscriber::reload::Layer::new(env_filter);
+    tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .init();
+    platform_log::set_filter_handle(filter_handle);
+    let default_log_policy = config.log_policy.clone();
 
     platform_log::append(
         &default_log_policy,
         "lightai-agent.log",
         "info",
         &format!(
-            "Agent starting, config source: {}",
-            Config::source_label(source)
+            "agent_start service=agent version={} config_source={} working_dir={} listen_addr={} server_url={} log_level={} log_path={}/{} append={} max_size_mb={} retention_days={} max_files={} collector_root={:?} gpu_collector_mode={} gpu_collector_enabled={:?} gpu_collector_disabled={:?} gpu_collector_env_keys={:?}",
+            env!("CARGO_PKG_VERSION"),
+            Config::source_label(source),
+            std::env::current_dir()?.display(),
+            config.listen_addr,
+            config.server_url,
+            config.log_policy.log_level,
+            config.log_policy.log_dir,
+            config.log_file,
+            config.log_append,
+            config.log_policy.log_max_file_bytes / (1024 * 1024),
+            config.log_policy.log_retention_days,
+            config.log_policy.log_retention_files,
+            config.collector_root,
+            config.collector_mode,
+            config.collector_enabled,
+            config.collector_disabled,
+            config.collector_env.iter().map(|(id, env)| (id, env.keys().collect::<Vec<_>>())).collect::<Vec<_>>()
         ),
     )
     .await?;

@@ -35,20 +35,20 @@ pub async fn poll_agent_task(
         if Instant::now() >= deadline {
             return Ok(AgentTaskPollResponse {
                 task: None,
-                agent_config: repository::effective_agent_config(pool, node_id).await?,
+                desired_runtime_config: repository::desired_runtime_config(pool, node_id).await?,
             });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait = remaining.min(Duration::from_secs(AGENT_TASK_LONG_POLL_SECS));
         if timeout(wait, task_notify().notified()).await.is_ok() {
-            let effective_config = repository::effective_agent_config(pool, node_id).await?;
+            let effective_config = repository::desired_runtime_config(pool, node_id).await?;
             if next_queued_agent_task(pool, node_id).await?.is_none()
                 && current_config_version
                     .is_some_and(|version| version != effective_config.config_version)
             {
                 return Ok(AgentTaskPollResponse {
                     task: None,
-                    agent_config: effective_config,
+                    desired_runtime_config: effective_config,
                 });
             }
         }
@@ -108,7 +108,7 @@ pub async fn poll_agent_task(
         .await?;
     Ok(AgentTaskPollResponse {
         task: Some(agent_task_from_row(row)?),
-        agent_config: repository::effective_agent_config(pool, node_id).await?,
+        desired_runtime_config: repository::desired_runtime_config(pool, node_id).await?,
     })
 }
 

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 /// Config loading source, for logging.
@@ -17,10 +19,14 @@ pub struct Config {
     pub state_path: String,
     pub ca_cert_path: Option<String>,
     pub insecure_skip_tls_verify: bool,
+    pub log_policy: crate::platform_log::LogPolicy,
+    pub log_file: String,
+    pub log_append: bool,
     pub collector_root: Option<String>,
     pub collector_mode: String,
     pub collector_enabled: Vec<String>,
     pub collector_disabled: Vec<String>,
+    pub collector_env: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Config {
@@ -32,10 +38,14 @@ impl Default for Config {
             state_path: "data/agent-state.toml".to_string(),
             ca_cert_path: Some("./certs/ca.crt".to_string()),
             insecure_skip_tls_verify: false,
+            log_policy: crate::platform_log::LogPolicy::default(),
+            log_file: crate::platform_log::AGENT_SERVICE_LOG_FILE.to_string(),
+            log_append: true,
             collector_root: Some("./collectors/gpu".to_string()),
             collector_mode: "explicit".to_string(),
             collector_enabled: vec!["nvidia-wsl".to_string()],
             collector_disabled: Vec::new(),
+            collector_env: BTreeMap::new(),
         }
     }
 }
@@ -116,6 +126,32 @@ impl Config {
                 config.insecure_skip_tls_verify = value;
             }
         }
+        if let Some(logging) = file_config.logging {
+            if let Some(value) = logging.level {
+                config.log_policy.log_level = value;
+            }
+            if let Some(value) = logging.dir {
+                config.log_policy.log_dir = value;
+            }
+            if let Some(value) = logging.file {
+                crate::platform_log::validate_log_file_name(&value)?;
+                config.log_file = value.clone();
+                config.log_policy.log_file = value;
+            }
+            if let Some(value) = logging.append {
+                config.log_append = value;
+            }
+            if let Some(value) = logging.max_size_mb {
+                config.log_policy.log_max_file_bytes = value.saturating_mul(1024 * 1024);
+            }
+            if let Some(value) = logging.retention_days {
+                config.log_policy.log_retention_days = value;
+            }
+            if let Some(value) = logging.max_files {
+                config.log_policy.log_retention_files = value;
+            }
+            crate::platform_log::validate_policy(&config.log_policy)?;
+        }
 
         if let Some(gc) = file_config.gpu_collectors {
             if let Some(root) = gc.root {
@@ -137,6 +173,7 @@ impl Config {
             if let Some(disabled) = gc.disabled {
                 config.collector_disabled = disabled;
             }
+            config.collector_env = gc.env;
         }
 
         Ok(config)
@@ -158,6 +195,7 @@ struct FileConfig {
     agent: Option<AgentSection>,
     server: Option<ServerSection>,
     gpu_collectors: Option<GpuCollectorsSection>,
+    logging: Option<LoggingSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +222,20 @@ struct GpuCollectorsSection {
     mode: Option<String>,
     enabled: Option<Vec<String>>,
     disabled: Option<Vec<String>>,
+    #[serde(default)]
+    env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingSection {
+    level: Option<String>,
+    dir: Option<String>,
+    file: Option<String>,
+    append: Option<bool>,
+    max_size_mb: Option<u64>,
+    retention_days: Option<u64>,
+    max_files: Option<usize>,
 }
 
 fn hostname() -> String {
@@ -210,6 +262,15 @@ ca_cert_path = "./certs/ca.crt"
 
 # WARNING: Only for temporary diagnostics.  Never use in production.
 # insecure_skip_tls_verify = false
+
+[logging]
+level = "info"
+dir = "./logs"
+file = "lightai-agent.log"
+append = true
+max_size_mb = 100
+retention_days = 14
+max_files = 20
 
 # ── GPU / accelerator collector configuration ──
 # Paths are relative to the process CWD.
@@ -238,6 +299,10 @@ root = "./collectors/gpu"
 mode = "explicit"         # "explicit" (only enabled list) or "auto" (scan all)
 enabled = ["nvidia-wsl"]
 # disabled = []
+#
+# Optional environment variables are scoped to one collector id.
+# [gpu_collectors.env.metax]
+# MX_SMI = "/usr/bin/mx-smi"
 "#;
 
 #[cfg(test)]
@@ -277,6 +342,9 @@ root = "/opt/lightai/collectors/gpu"
 mode = "explicit"
 enabled = ["nvidia-wsl"]
 disabled = ["example-disabled"]
+
+[gpu_collectors.env.metax]
+MX_SMI = "/usr/bin/mx-smi"
 "#;
         let config = Config::from_toml(toml).unwrap();
         assert_eq!(
@@ -285,6 +353,7 @@ disabled = ["example-disabled"]
         );
         assert_eq!(config.collector_mode, "explicit");
         assert_eq!(config.collector_enabled, vec!["nvidia-wsl"]);
+        assert_eq!(config.collector_env["metax"]["MX_SMI"], "/usr/bin/mx-smi");
     }
 
     #[test]

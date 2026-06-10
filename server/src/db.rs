@@ -3,6 +3,11 @@ use sqlx::{Executor, SqlitePool};
 use std::str::FromStr;
 
 pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
+    let started = std::time::Instant::now();
+    tracing::info!(
+        database_url = %crate::platform_log::sanitize_summary(database_url, 256),
+        "db_open_start"
+    );
     ensure_sqlite_parent_dir(database_url).await?;
 
     let options = SqliteConnectOptions::from_str(database_url)?
@@ -15,6 +20,11 @@ pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
         .connect_with(options)
         .await?;
     migrate(&pool).await?;
+    tracing::info!(
+        duration_ms = started.elapsed().as_millis(),
+        migration_status = "applied",
+        "db_open_success"
+    );
     Ok(pool)
 }
 
@@ -32,6 +42,11 @@ pub async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .await?;
     execute_sql_file(pool, include_str!("../../migrations/0005_platform.sql")).await?;
+    execute_sql_file(
+        pool,
+        include_str!("../../migrations/0006_agent_runtime_config.sql"),
+    )
+    .await?;
     Ok(())
 }
 

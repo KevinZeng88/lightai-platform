@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static LOG_WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static LOG_FILTER_HANDLE: OnceLock<
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
+> = OnceLock::new();
 
 pub const AGENT_SERVICE_LOG_FILE: &str = "lightai-agent.log";
 
@@ -15,6 +21,8 @@ pub struct LogPolicy {
     pub log_retention_files: usize,
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
+    #[serde(default = "default_log_file")]
+    pub log_file: String,
 }
 
 impl Default for LogPolicy {
@@ -22,9 +30,10 @@ impl Default for LogPolicy {
         Self {
             log_dir: "logs".to_string(),
             log_level: "info".to_string(),
-            log_max_file_bytes: 10 * 1024 * 1024,
-            log_retention_files: 5,
-            log_retention_days: 7,
+            log_max_file_bytes: 100 * 1024 * 1024,
+            log_retention_files: 20,
+            log_retention_days: 14,
+            log_file: AGENT_SERVICE_LOG_FILE.to_string(),
         }
     }
 }
@@ -49,8 +58,13 @@ fn default_log_retention_days() -> u64 {
     LogPolicy::default().log_retention_days
 }
 
+fn default_log_file() -> String {
+    AGENT_SERVICE_LOG_FILE.to_string()
+}
+
 pub fn validate_policy(policy: &LogPolicy) -> anyhow::Result<()> {
     validate_log_dir(&policy.log_dir)?;
+    validate_log_file_name(&policy.log_file)?;
     match policy.log_level.as_str() {
         "error" | "warn" | "info" | "debug" | "trace" => {}
         _ => anyhow::bail!("log_level is invalid"),
@@ -63,6 +77,25 @@ pub fn validate_policy(policy: &LogPolicy) -> anyhow::Result<()> {
     }
     if policy.log_retention_days > 3650 {
         anyhow::bail!("log_retention_days must be between 0 and 3650");
+    }
+    Ok(())
+}
+
+pub fn set_filter_handle(
+    handle: tracing_subscriber::reload::Handle<
+        tracing_subscriber::EnvFilter,
+        tracing_subscriber::Registry,
+    >,
+) {
+    let _ = LOG_FILTER_HANDLE.set(handle);
+}
+
+pub fn reload_level(level: &str) -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_new(level)?;
+    if let Some(handle) = LOG_FILTER_HANDLE.get() {
+        handle
+            .reload(filter)
+            .map_err(|error| anyhow::anyhow!("failed to reload tracing level: {error}"))?;
     }
     Ok(())
 }
@@ -85,6 +118,20 @@ pub fn validate_log_dir(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn validate_log_file_name(value: &str) -> anyhow::Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed, "." | "..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        anyhow::bail!("logging.file must be a safe file name without path components");
+    }
+    Ok(())
+}
+
 pub async fn append(
     policy: &LogPolicy,
     file_name: &str,
@@ -95,8 +142,12 @@ pub async fn append(
         return Ok(());
     }
     validate_policy(policy)?;
+    let _guard = LOG_WRITE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let dir = prepare_dir(&policy.log_dir).await?;
-    let file_path = safe_log_file(&dir, file_name)?;
+    let file_path = safe_log_file(&dir, resolve_file_name(policy, file_name))?;
     let line = format!(
         "{} [{}] {}\n",
         format_timestamp(),
@@ -122,7 +173,7 @@ pub async fn read_tail(
 ) -> anyhow::Result<String> {
     validate_policy(policy)?;
     let dir = prepare_dir(&policy.log_dir).await?;
-    let file_path = safe_log_file(&dir, file_name)?;
+    let file_path = safe_log_file(&dir, resolve_file_name(policy, file_name))?;
     let bytes = match tokio::fs::read(&file_path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -139,7 +190,7 @@ pub async fn read_tail_existing(
 ) -> anyhow::Result<String> {
     validate_policy(policy)?;
     let dir = prepare_dir(&policy.log_dir).await?;
-    let file_path = safe_log_file(&dir, file_name)?;
+    let file_path = safe_log_file(&dir, resolve_file_name(policy, file_name))?;
     let bytes = match tokio::fs::read(&file_path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -159,22 +210,34 @@ pub fn sanitize(value: &str) -> String {
             if [
                 "token",
                 "password",
+                "passwd",
                 "authorization",
+                "bearer",
                 "api key",
                 "api_key",
                 "apikey",
                 "secret",
+                "private key",
             ]
             .iter()
             .any(|needle| lower.contains(needle))
             {
-                "[redacted — sensitive log line]".to_string()
+                "[redacted sensitive log line]".to_string()
             } else {
                 line.chars().take(1000).collect()
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn sanitize_summary(value: &str, max_chars: usize) -> String {
+    let sanitized = sanitize(value).replace(['\r', '\n', '\t'], " ");
+    let mut output = sanitized.chars().take(max_chars).collect::<String>();
+    if sanitized.chars().count() > max_chars {
+        output.push_str(" [truncated]");
+    }
+    output
 }
 
 async fn prepare_dir(value: &str) -> anyhow::Result<PathBuf> {
@@ -192,13 +255,16 @@ async fn prepare_dir(value: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn safe_log_file(dir: &Path, file_name: &str) -> anyhow::Result<PathBuf> {
-    if !matches!(
-        file_name,
-        "server.log" | AGENT_SERVICE_LOG_FILE | "instance.log"
-    ) {
-        anyhow::bail!("log file is not managed by platform");
-    }
+    validate_log_file_name(file_name)?;
     Ok(dir.join(file_name))
+}
+
+fn resolve_file_name<'a>(policy: &'a LogPolicy, requested: &'a str) -> &'a str {
+    if requested == AGENT_SERVICE_LOG_FILE {
+        &policy.log_file
+    } else {
+        requested
+    }
 }
 
 fn missing_log_message(file_name: &str) -> String {
@@ -221,45 +287,69 @@ async fn rotate_if_needed(
     if current_size + incoming_bytes <= policy.log_max_file_bytes {
         return Ok(());
     }
-    for index in (1..=policy.log_retention_files).rev() {
-        let from = rotated_path(path, index);
-        let to = rotated_path(path, index + 1);
-        if tokio::fs::metadata(&from).await.is_ok() {
-            let _ = tokio::fs::rename(&from, &to).await;
-        }
-    }
     if tokio::fs::metadata(path).await.is_ok() {
-        tokio::fs::rename(path, rotated_path(path, 1)).await?;
+        tokio::fs::rename(path, timestamped_rotated_path(path).await).await?;
     }
     Ok(())
 }
 
 async fn cleanup_retention(path: &Path, policy: &LogPolicy) -> anyhow::Result<()> {
-    for index in (policy.log_retention_files + 1)..=(policy.log_retention_files + 20) {
-        let _ = tokio::fs::remove_file(rotated_path(path, index)).await;
-    }
-    if policy.log_retention_days == 0 {
-        return Ok(());
-    }
+    let mut archives = rotated_archives(path).await?;
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(
             policy.log_retention_days * 86_400,
         ))
         .unwrap_or(std::time::UNIX_EPOCH);
-    for index in 1..=(policy.log_retention_files + 20) {
-        let rotated = rotated_path(path, index);
-        if let Ok(metadata) = tokio::fs::metadata(&rotated).await {
-            if metadata.modified().unwrap_or(std::time::SystemTime::now()) < cutoff {
-                let _ = tokio::fs::remove_file(rotated).await;
-            }
+    for (archive, modified) in &archives {
+        if *modified < cutoff {
+            let _ = tokio::fs::remove_file(archive).await;
         }
+    }
+    archives = rotated_archives(path).await?;
+    archives.sort_by_key(|(_, modified)| *modified);
+    let excess = archives.len().saturating_sub(policy.log_retention_files);
+    for (archive, _) in archives.into_iter().take(excess) {
+        let _ = tokio::fs::remove_file(archive).await;
     }
     Ok(())
 }
 
-fn rotated_path(path: &Path, index: usize) -> PathBuf {
+async fn timestamped_rotated_path(path: &Path) -> PathBuf {
     let file_name = path.file_name().and_then(|v| v.to_str()).unwrap_or("log");
-    path.with_file_name(format!("{file_name}.{index}"))
+    let stamp = format_archive_timestamp();
+    let mut candidate = path.with_file_name(format!("{file_name}.{stamp}"));
+    let mut sequence = 1usize;
+    while tokio::fs::metadata(&candidate).await.is_ok() {
+        candidate = path.with_file_name(format!("{file_name}.{stamp}.{sequence}"));
+        sequence += 1;
+    }
+    candidate
+}
+
+async fn rotated_archives(path: &Path) -> anyhow::Result<Vec<(PathBuf, std::time::SystemTime)>> {
+    let Some(dir) = path.parent() else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!(
+        "{}.",
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("log")
+    );
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let mut archives = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            let modified = entry
+                .metadata()
+                .await?
+                .modified()
+                .unwrap_or(std::time::UNIX_EPOCH);
+            archives.push((entry.path(), modified));
+        }
+    }
+    Ok(archives)
 }
 
 fn level_enabled(configured: &str, level: &str) -> bool {
@@ -291,6 +381,14 @@ fn format_timestamp() -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         year, month, day, hours, minutes, seconds
     )
+}
+
+fn format_archive_timestamp() -> String {
+    format_timestamp()
+        .replace(['-', ':'], "")
+        .replace('T', "-")
+        .trim_end_matches('Z')
+        .to_string()
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {

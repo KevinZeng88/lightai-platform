@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use crate::platform_log::LogPolicy;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize)]
 pub struct RegisterRequest {
@@ -16,18 +16,59 @@ pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
     pub heartbeat_interval_secs: u64,
-    pub agent_config: Option<AgentConfig>,
+    pub desired_runtime_config: Option<AgentRuntimeConfig>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct HeartbeatResponse {
-    pub agent_config: Option<AgentConfig>,
+    pub desired_runtime_config: Option<AgentRuntimeConfig>,
     #[serde(default)]
     pub collector_registry: Vec<crate::collector::registry::RegistryEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct AgentConfig {
+pub struct RuntimeLoggingConfig {
+    pub level: String,
+    pub max_size_mb: u64,
+    pub retention_days: u64,
+    pub max_files: usize,
+}
+
+impl Default for RuntimeLoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            max_size_mb: 100,
+            retention_days: 14,
+            max_files: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeGpuCollectorsConfig {
+    pub mode: String,
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for RuntimeGpuCollectorsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "explicit".to_string(),
+            enabled: Vec::new(),
+            disabled: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AgentRuntimeConfig {
     pub config_version: i64,
     pub heartbeat_interval_secs: u64,
     pub metrics_sample_interval_secs: u64,
@@ -43,12 +84,12 @@ pub struct AgentConfig {
     pub collector_timeout_secs: u64,
     #[serde(default = "default_collector_max_output_bytes")]
     pub collector_max_output_bytes: usize,
-    #[serde(default, flatten)]
-    pub log_policy: LogPolicy,
+    pub logging: RuntimeLoggingConfig,
+    pub gpu_collectors: RuntimeGpuCollectorsConfig,
     pub last_config_updated_at: Option<i64>,
 }
 
-impl Default for AgentConfig {
+impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
             config_version: 0,
@@ -61,10 +102,119 @@ impl Default for AgentConfig {
             allowed_model_dirs: Vec::new(),
             collector_timeout_secs: default_collector_timeout_secs(),
             collector_max_output_bytes: default_collector_max_output_bytes(),
-            log_policy: LogPolicy::default(),
+            logging: RuntimeLoggingConfig::default(),
+            gpu_collectors: RuntimeGpuCollectorsConfig::default(),
             last_config_updated_at: None,
         }
     }
+}
+
+impl AgentRuntimeConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, value, min) in [
+            ("heartbeat_interval_secs", self.heartbeat_interval_secs, 2),
+            ("task_poll_interval_secs", self.task_poll_interval_secs, 1),
+            (
+                "config_refresh_interval_secs",
+                self.config_refresh_interval_secs,
+                5,
+            ),
+            (
+                "metrics_sample_interval_secs",
+                self.metrics_sample_interval_secs,
+                1,
+            ),
+        ] {
+            if !(min..=3600).contains(&value) {
+                anyhow::bail!("{name} must be between {min} and 3600");
+            }
+        }
+        for (name, value) in [
+            ("command_timeout_secs", self.command_timeout_secs),
+            (
+                "environment_check_timeout_secs",
+                self.environment_check_timeout_secs,
+            ),
+            ("collector_timeout_secs", self.collector_timeout_secs),
+        ] {
+            if !(1..=86_400).contains(&value) {
+                anyhow::bail!("{name} must be between 1 and 86400");
+            }
+        }
+        if self.collector_max_output_bytes == 0
+            || self.collector_max_output_bytes > 16 * 1024 * 1024
+        {
+            anyhow::bail!("collector_max_output_bytes must be between 1 and 16777216");
+        }
+        if !matches!(
+            self.logging.level.as_str(),
+            "error" | "warn" | "info" | "debug"
+        ) {
+            anyhow::bail!("logging.level must be error, warn, info, or debug");
+        }
+        if !(10..=2048).contains(&self.logging.max_size_mb) {
+            anyhow::bail!("logging.max_size_mb must be between 10 and 2048");
+        }
+        if !(1..=365).contains(&self.logging.retention_days) {
+            anyhow::bail!("logging.retention_days must be between 1 and 365");
+        }
+        if !(1..=200).contains(&self.logging.max_files) {
+            anyhow::bail!("logging.max_files must be between 1 and 200");
+        }
+        if !matches!(self.gpu_collectors.mode.as_str(), "explicit" | "auto") {
+            anyhow::bail!("gpu_collectors.mode must be explicit or auto");
+        }
+        if self
+            .gpu_collectors
+            .enabled
+            .iter()
+            .any(|id| self.gpu_collectors.disabled.contains(id))
+        {
+            anyhow::bail!("gpu_collectors enabled and disabled lists must not overlap");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveLoggingConfig {
+    pub level: String,
+    pub max_size_mb: u64,
+    pub retention_days: u64,
+    pub max_files: usize,
+    pub dir: String,
+    pub file: String,
+    pub append: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveGpuCollectorsConfig {
+    pub root: Option<String>,
+    pub mode: String,
+    pub enabled: Vec<String>,
+    pub disabled: Vec<String>,
+    pub env_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveRuntimeConfig {
+    pub config_version: i64,
+    pub source: String,
+    pub applied_status: String,
+    pub requires_restart_fields: Vec<String>,
+    pub last_apply_error: Option<String>,
+    pub heartbeat_interval_secs: u64,
+    pub task_poll_interval_secs: u64,
+    pub config_refresh_interval_secs: u64,
+    pub metrics_sample_interval_secs: u64,
+    pub command_timeout_secs: u64,
+    pub environment_check_timeout_secs: u64,
+    pub allowed_model_dirs: Vec<String>,
+    pub collector_timeout_secs: u64,
+    pub collector_max_output_bytes: usize,
+    pub logging: EffectiveLoggingConfig,
+    pub gpu_collectors: EffectiveGpuCollectorsConfig,
+    pub last_config_updated_at: Option<i64>,
 }
 
 fn default_collector_timeout_secs() -> u64 {
@@ -86,7 +236,7 @@ pub struct HeartbeatRequest {
     /// One of: "no_collector_configured", "collector_configured_but_failed",
     /// "collector_ok_no_devices", "collector_ok_devices_found".
     pub collector_status: String,
-    pub agent_config: AgentConfig,
+    pub effective_runtime_config: EffectiveRuntimeConfig,
     pub managed_instances: Vec<ManagedInstanceReport>,
 }
 
@@ -138,7 +288,7 @@ pub struct AgentTaskPollRequest {
 #[derive(Debug, Deserialize)]
 pub struct AgentTaskPollResponse {
     pub task: Option<AgentTask>,
-    pub agent_config: Option<AgentConfig>,
+    pub desired_runtime_config: Option<AgentRuntimeConfig>,
 }
 
 #[derive(Debug, Deserialize)]

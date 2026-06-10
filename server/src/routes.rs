@@ -10,8 +10,8 @@ use tower_http::services::ServeDir;
 
 use crate::domain;
 use crate::models::{
-    AgentConfigPolicy, AgentTaskPollRequest, AgentTaskResultRequest, AuditQuery, AuthResponse,
-    AuthUser, ChangePasswordRequest, CollectorRegistryEntry, FrontendErrorReport,
+    AgentRuntimeConfigPatch, AgentTaskPollRequest, AgentTaskResultRequest, AuditQuery,
+    AuthResponse, AuthUser, ChangePasswordRequest, CollectorRegistryEntry, FrontendErrorReport,
     GatewayTaskRequest, GpuMetricsQuery, HeartbeatRequest, HeartbeatResponse, LogQuery,
     LoginRequest, MetricsQuery, ModelFileRequest, ModelFileTrashRequest,
     ModelInstanceCreateRequest, ModelInstanceUpdateRequest, ModelRequest, RegisterCollectorRequest,
@@ -102,11 +102,11 @@ pub fn app_with_web(
         .route("/api/config/agent", get(list_agent_config_policies))
         .route(
             "/api/config/agent/global",
-            get(get_global_agent_config_policy).put(update_global_agent_config_policy),
+            get(get_global_agent_config_policy).patch(update_global_agent_config_policy),
         )
         .route(
             "/api/nodes/{node_id}/config",
-            get(get_node_agent_config_policy).put(update_node_agent_config_policy),
+            get(get_node_agent_config_policy).patch(update_node_agent_config_policy),
         )
         .route("/api/nodes/{node_id}/metrics", get(node_metrics))
         .route(
@@ -760,6 +760,8 @@ async fn register_agent(
     State(pool): State<SqlitePool>,
     Json(request): Json<RegisterRequest>,
 ) -> Result<Json<crate::models::RegisterResponse>, ApiError> {
+    let started = std::time::Instant::now();
+    let node_name = request.name.clone();
     let response = match repository::register_node(&pool, request).await {
         Ok(response) => response,
         Err(error) => {
@@ -779,6 +781,13 @@ async fn register_agent(
         &format!("Agent registered successfully node_id={}", response.node_id),
     )
     .await;
+    tracing::info!(
+        node_id = %response.node_id,
+        node_name = %node_name,
+        duration_ms = started.elapsed().as_millis(),
+        result = "success",
+        "agent_register"
+    );
     Ok(Json(response))
 }
 
@@ -787,19 +796,35 @@ async fn agent_heartbeat(
     headers: HeaderMap,
     Json(request): Json<HeartbeatRequest>,
 ) -> Result<Json<HeartbeatResponse>, ApiError> {
+    let started = std::time::Instant::now();
     let token = bearer_token(&headers).ok_or(ApiError::Unauthorized)?;
     if !repository::authenticate_node(&pool, &request.node_id, token).await? {
         return Err(ApiError::Unauthorized);
     }
 
     let node_id = request.node_id.clone();
+    let received_config_version = request
+        .effective_runtime_config
+        .as_ref()
+        .map(|config| config.config_version);
+    let gpu_device_count = request.gpus.len();
     repository::record_heartbeat(&pool, request).await?;
     let collector_registry = repository::list_collector_registry(&pool)
         .await
         .unwrap_or_default();
+    let desired_runtime_config = repository::desired_runtime_config(&pool, &node_id).await?;
+    tracing::debug!(
+        node_id = %node_id,
+        received_config_version,
+        server_config_version = desired_runtime_config.config_version,
+        config_update_returned = received_config_version != Some(desired_runtime_config.config_version),
+        gpu_device_count,
+        duration_ms = started.elapsed().as_millis(),
+        "agent_heartbeat"
+    );
     Ok(Json(HeartbeatResponse {
         status: "ok",
-        agent_config: repository::effective_agent_config(&pool, &node_id).await?,
+        desired_runtime_config,
         collector_registry,
     }))
 }
@@ -948,21 +973,21 @@ async fn list_audit_events(
 
 async fn list_agent_config_policies(
     State(pool): State<SqlitePool>,
-) -> Result<Json<crate::models::AgentConfigPoliciesResponse>, ApiError> {
+) -> Result<Json<crate::models::AgentRuntimeConfigPoliciesResponse>, ApiError> {
     Ok(Json(repository::list_agent_config_policies(&pool).await?))
 }
 
 async fn get_global_agent_config_policy(
     State(pool): State<SqlitePool>,
-) -> Result<Json<crate::models::AgentConfigPolicyView>, ApiError> {
+) -> Result<Json<crate::models::AgentRuntimeConfigView>, ApiError> {
     Ok(Json(repository::global_agent_config_policy(&pool).await?))
 }
 
 async fn update_global_agent_config_policy(
     State(pool): State<SqlitePool>,
     Extension(user): Extension<AuthUser>,
-    Json(request): Json<AgentConfigPolicy>,
-) -> Result<Json<crate::models::AgentConfigPolicyView>, ApiError> {
+    Json(request): Json<AgentRuntimeConfigPatch>,
+) -> Result<Json<crate::models::AgentRuntimeConfigView>, ApiError> {
     let view = repository::update_global_agent_config_policy(&pool, request).await?;
     audit_actor_result(
         &pool,
@@ -983,7 +1008,7 @@ async fn update_global_agent_config_policy(
 async fn get_node_agent_config_policy(
     State(pool): State<SqlitePool>,
     Path(node_id): Path<String>,
-) -> Result<Json<crate::models::AgentConfigPolicyView>, ApiError> {
+) -> Result<Json<crate::models::AgentRuntimeConfigView>, ApiError> {
     Ok(Json(
         repository::node_agent_config_policy(&pool, &node_id).await?,
     ))
@@ -993,8 +1018,8 @@ async fn update_node_agent_config_policy(
     State(pool): State<SqlitePool>,
     Extension(user): Extension<AuthUser>,
     Path(node_id): Path<String>,
-    Json(request): Json<AgentConfigPolicy>,
-) -> Result<Json<crate::models::AgentConfigPolicyView>, ApiError> {
+    Json(request): Json<AgentRuntimeConfigPatch>,
+) -> Result<Json<crate::models::AgentRuntimeConfigView>, ApiError> {
     let view = repository::update_node_agent_config_policy(&pool, &node_id, request).await?;
     audit_actor_result(
         &pool,
