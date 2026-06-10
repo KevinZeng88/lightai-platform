@@ -8,17 +8,42 @@ COLLECTOR="metax"
 VENDOR="metax"
 
 find_mx_smi() {
-    for candidate in /usr/bin/mx-smi /usr/local/bin/mx-smi; do
+    if command -v mx-smi >/dev/null 2>&1; then
+        candidate=$(command -v mx-smi)
+        case "$candidate" in
+            /*)
+                if [ -x "$candidate" ]; then
+                    printf '%s\n' "$candidate"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    for candidate in \
+        /usr/bin/mx-smi \
+        /usr/local/bin/mx-smi \
+        /opt/maca/bin/mx-smi \
+        /usr/local/maca/bin/mx-smi
+    do
         if [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
         fi
     done
-    command -v mx-smi 2>/dev/null || return 1
+    return 1
 }
 
-MX_SMI=$(find_mx_smi || true)
-if [ -z "$MX_SMI" ] || [ ! -x "$MX_SMI" ]; then
+if [ "${MX_SMI+x}" = x ]; then
+    if [ -z "$MX_SMI" ] || [ ! -x "$MX_SMI" ]; then
+        printf 'STATUS\t1\tnot_available\t%s\t%s\tconfigured MX_SMI is not executable\n' \
+            "$VENDOR" "$COLLECTOR"
+        exit 0
+    fi
+else
+    MX_SMI=$(find_mx_smi || true)
+fi
+
+if [ -z "${MX_SMI:-}" ]; then
     printf 'STATUS\t1\tnot_available\t%s\t%s\tmx-smi not found or not executable\n' \
         "$VENDOR" "$COLLECTOR"
     exit 0
@@ -50,14 +75,26 @@ awk -F '|' '
         return value
     }
 
-    FNR == NR && /^GPU#[0-9]+[[:space:]]/ {
-        split($0, list_fields, /[[:space:]]+/)
+    FNR == NR && /^[[:space:]]*GPU#[0-9]+[[:space:]]/ {
+        line = $0
+        sub(/^[[:space:]]*/, "", line)
+        split(line, list_fields, /[[:space:]]+/)
         gpu_index = list_fields[1]
         sub(/^GPU#/, "", gpu_index)
-        uuid = $0
-        sub(/^.*UUID:[[:space:]]*/, "", uuid)
-        sub(/\).*$/, "", uuid)
-        keys[gpu_index] = uuid != "" ? "metax:" uuid : "metax:index-" gpu_index
+        pci = list_fields[3]
+        uuid = ""
+        if (line ~ /UUID:[[:space:]]*/) {
+            uuid = line
+            sub(/^.*UUID:[[:space:]]*/, "", uuid)
+            sub(/\).*$/, "", uuid)
+        }
+        if (uuid != "" && uuid != "[N/A]") {
+            keys[gpu_index] = "metax:" uuid
+        } else if (pci != "" && pci != "[N/A]") {
+            keys[gpu_index] = "metax:pci:" pci
+        } else {
+            keys[gpu_index] = "metax:index:" gpu_index
+        }
         next
     }
 
@@ -94,7 +131,7 @@ awk -F '|' '
         health = state == "Available" ? "ok" : "warning"
         key = keys[current_index]
         if (key == "") {
-            key = "metax:index-" current_index
+            key = "metax:index:" current_index
         }
         message = "state=" state "; source=mx-smi summary"
 

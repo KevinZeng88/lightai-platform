@@ -153,13 +153,19 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
     let node_id = registered["node_id"].as_str().unwrap();
     let token = registered["agent_token"].as_str().unwrap();
 
-    assert_eq!(registered["agent_config"]["config_version"], 1);
-    assert_eq!(registered["agent_config"]["heartbeat_interval_secs"], 15);
+    assert_eq!(registered["desired_runtime_config"]["config_version"], 1);
     assert_eq!(
-        registered["agent_config"]["metrics_sample_interval_secs"],
+        registered["desired_runtime_config"]["heartbeat_interval_secs"],
         15
     );
-    assert_eq!(registered["agent_config"]["task_poll_interval_secs"], 15);
+    assert_eq!(
+        registered["desired_runtime_config"]["metrics_sample_interval_secs"],
+        15
+    );
+    assert_eq!(
+        registered["desired_runtime_config"]["task_poll_interval_secs"],
+        15
+    );
 
     let (status, _) = request(
         app.clone(),
@@ -171,14 +177,23 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
             "metrics": {},
             "gpus": [],
             "collector_errors": [],
-            "agent_config": {
+            "effective_runtime_config": {
                 "config_version": 1,
+                "source": "local",
+                "applied_status": "local",
+                "requires_restart_fields": [],
+                "last_apply_error": null,
                 "heartbeat_interval_secs": 15,
                 "metrics_sample_interval_secs": 30,
                 "task_poll_interval_secs": 20,
                 "config_refresh_interval_secs": 60,
                 "command_timeout_secs": 5,
                 "environment_check_timeout_secs": 5,
+                "allowed_model_dirs": [],
+                "collector_timeout_secs": 5,
+                "collector_max_output_bytes": 1048576,
+                "logging": {"level":"info","max_size_mb":100,"retention_days":14,"max_files":20,"dir":"./logs","file":"lightai-agent.log","append":true},
+                "gpu_collectors": {"root":"./collectors/gpu","mode":"explicit","enabled":[],"disabled":[],"env_keys":{}},
                 "last_config_updated_at": 1_700_000_000i64
             }
         })),
@@ -201,14 +216,23 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
                         "metrics": {},
                         "gpus": [],
                         "collector_errors": [],
-                        "agent_config": {
+                        "effective_runtime_config": {
                             "config_version": 1,
+                            "source": "local",
+                            "applied_status": "applied",
+                            "requires_restart_fields": [],
+                            "last_apply_error": null,
                             "heartbeat_interval_secs": 15,
                             "metrics_sample_interval_secs": 30,
                             "task_poll_interval_secs": 20,
                             "config_refresh_interval_secs": 60,
                             "command_timeout_secs": 5,
                             "environment_check_timeout_secs": 5,
+                            "allowed_model_dirs": [],
+                            "collector_timeout_secs": 5,
+                            "collector_max_output_bytes": 1048576,
+                            "logging": {"level":"info","max_size_mb":100,"retention_days":14,"max_files":20,"dir":"./logs","file":"lightai-agent.log","append":true},
+                            "gpu_collectors": {"root":"./collectors/gpu","mode":"explicit","enabled":[],"disabled":[],"env_keys":{}},
                             "last_config_updated_at": 1_700_000_000i64
                         }
                     })
@@ -221,13 +245,19 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(heartbeat["agent_config"]["config_version"], 1);
+    assert_eq!(heartbeat["desired_runtime_config"]["config_version"], 1);
 
     let (status, nodes) = request(app, "GET", "/api/nodes", None).await;
     assert_eq!(status, StatusCode::OK);
     let node = &nodes["nodes"].as_array().unwrap()[0];
-    assert_eq!(node["agent_config"]["metrics_sample_interval_secs"], 30);
-    assert_eq!(node["agent_config"]["task_poll_interval_secs"], 20);
+    assert_eq!(
+        node["effective_runtime_config"]["metrics_sample_interval_secs"],
+        30
+    );
+    assert_eq!(
+        node["effective_runtime_config"]["task_poll_interval_secs"],
+        20
+    );
 }
 
 // ── register_node reuses node_id by name + hostname ──

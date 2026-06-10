@@ -7,6 +7,45 @@ use tower::ServiceExt;
 
 mod common;
 
+fn effective_runtime_config_json(
+    heartbeat_interval_secs: u64,
+    metrics_sample_interval_secs: u64,
+) -> Value {
+    json!({
+        "config_version": 1,
+        "source": "local",
+        "applied_status": "local",
+        "requires_restart_fields": [],
+        "last_apply_error": null,
+        "heartbeat_interval_secs": heartbeat_interval_secs,
+        "metrics_sample_interval_secs": metrics_sample_interval_secs,
+        "task_poll_interval_secs": 15,
+        "config_refresh_interval_secs": 60,
+        "command_timeout_secs": 5,
+        "environment_check_timeout_secs": 5,
+        "allowed_model_dirs": [],
+        "collector_timeout_secs": 5,
+        "collector_max_output_bytes": 1048576,
+        "logging": {
+            "level": "info",
+            "max_size_mb": 100,
+            "retention_days": 14,
+            "max_files": 20,
+            "dir": "./logs",
+            "file": "lightai-agent.log",
+            "append": true
+        },
+        "gpu_collectors": {
+            "root": "./collectors/gpu",
+            "mode": "explicit",
+            "enabled": [],
+            "disabled": [],
+            "env_keys": {}
+        },
+        "last_config_updated_at": null
+    })
+}
+
 async fn test_app() -> (sqlx::SqlitePool, axum::Router) {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     db::migrate(&pool).await.unwrap();
@@ -138,7 +177,7 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
 
     let (status, _) = cp_request(
         app.clone(),
-        "PUT",
+        "PATCH",
         "/api/config/agent/global",
         Some(json!({
             "heartbeat_interval_secs": 20,
@@ -155,7 +194,7 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
 
     let (status, _) = cp_request(
         app.clone(),
-        "PUT",
+        "PATCH",
         &format!("/api/nodes/{node_id}/config"),
         Some(json!({
             "metrics_sample_interval_secs": 5,
@@ -181,17 +220,7 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
                         "gpus": [],
                         "collector_errors": [],
                         "collector_status": "no_collector_configured",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5,
-                            "allowed_model_dirs": [],
-                            "collector_timeout_secs": 5,
-                            "collector_max_output_bytes": 1048576,
-                            "last_config_updated_at": null
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -203,22 +232,22 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        heartbeat_json["agent_config"]["heartbeat_interval_secs"],
+        heartbeat_json["desired_runtime_config"]["heartbeat_interval_secs"],
         20
     );
     assert_eq!(
-        heartbeat_json["agent_config"]["metrics_sample_interval_secs"],
+        heartbeat_json["desired_runtime_config"]["metrics_sample_interval_secs"],
         5
     );
     assert_eq!(
-        heartbeat_json["agent_config"]["allowed_model_dirs"][1],
+        heartbeat_json["desired_runtime_config"]["allowed_model_dirs"][1],
         "/mnt/models"
     );
 
     let (_, nodes_json) = cp_request(app, "GET", "/api/nodes", None).await;
     let node = &nodes_json["nodes"][0];
     assert_eq!(
-        node["effective_agent_config"]["metrics_sample_interval_secs"],
+        node["desired_runtime_config"]["metrics_sample_interval_secs"],
         5
     );
     assert_eq!(node["config_sync_status"], "out_of_sync");
@@ -265,14 +294,7 @@ async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
                         }],
                         "collector_errors": [],
                         "collector_status": "collector_ok_devices_found",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5,
-                            "last_config_updated_at": null
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -403,13 +425,7 @@ async fn heartbeat_rejects_invalid_token() {
                         "gpus": [],
                         "collector_errors": [],
                         "collector_status": "no_collector_configured",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -589,13 +605,7 @@ async fn collector_registry_heartbeat_includes_registry() {
         "gpus": [],
         "collector_errors": [],
         "collector_status": "no_collector_configured",
-        "agent_config": {
-            "config_version": 1,
-            "heartbeat_interval_secs": 15,
-            "metrics_sample_interval_secs": 30,
-            "command_timeout_secs": 5,
-            "environment_check_timeout_secs": 5
-        }
+        "effective_runtime_config": effective_runtime_config_json(15, 30)
     });
 
     let response = app

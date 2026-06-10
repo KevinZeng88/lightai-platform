@@ -199,6 +199,7 @@ async fn platform_log_rotates_and_sanitizes_sensitive_lines() {
         log_max_file_bytes: 80,
         log_retention_files: 2,
         log_retention_days: 7,
+        log_file: "lightai-agent.log".to_string(),
     };
 
     platform_log::append(&policy, "lightai-agent.log", "info", "first line")
@@ -221,10 +222,21 @@ async fn platform_log_rotates_and_sanitizes_sensitive_lines() {
         .unwrap();
     assert!(!content.contains("password=secret"));
     assert!(content.contains("third line"));
-    assert!(log_dir.join("lightai-agent.log.1").exists());
+    let archives = fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("lightai-agent.log.20"))
+        .collect::<Vec<_>>();
+    assert!(
+        (1..=policy.log_retention_files).contains(&archives.len()),
+        "expected retained timestamped archives"
+    );
 
     let _ = fs::remove_file(log_dir.join("lightai-agent.log"));
-    let _ = fs::remove_file(log_dir.join("lightai-agent.log.1"));
+    for archive in archives {
+        let _ = fs::remove_file(log_dir.join(archive));
+    }
     let _ = fs::remove_dir(log_dir);
 }
 

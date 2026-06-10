@@ -8,17 +8,42 @@ COLLECTOR="metax"
 VENDOR="metax"
 
 find_mx_smi() {
-    for candidate in /usr/bin/mx-smi /usr/local/bin/mx-smi; do
+    if command -v mx-smi >/dev/null 2>&1; then
+        candidate=$(command -v mx-smi)
+        case "$candidate" in
+            /*)
+                if [ -x "$candidate" ]; then
+                    printf '%s\n' "$candidate"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+    for candidate in \
+        /usr/bin/mx-smi \
+        /usr/local/bin/mx-smi \
+        /opt/maca/bin/mx-smi \
+        /usr/local/maca/bin/mx-smi
+    do
         if [ -x "$candidate" ]; then
             printf '%s\n' "$candidate"
             return 0
         fi
     done
-    command -v mx-smi 2>/dev/null || return 1
+    return 1
 }
 
-MX_SMI=$(find_mx_smi || true)
-if [ -z "$MX_SMI" ] || [ ! -x "$MX_SMI" ]; then
+if [ "${MX_SMI+x}" = x ]; then
+    if [ -z "$MX_SMI" ] || [ ! -x "$MX_SMI" ]; then
+        printf 'STATUS\t1\tnot_available\t%s\t%s\tconfigured MX_SMI is not executable\n' \
+            "$VENDOR" "$COLLECTOR"
+        exit 0
+    fi
+else
+    MX_SMI=$(find_mx_smi || true)
+fi
+
+if [ -z "${MX_SMI:-}" ]; then
     printf 'STATUS\t1\tnot_available\t%s\t%s\tmx-smi not found or not executable\n' \
         "$VENDOR" "$COLLECTOR"
     exit 0
@@ -53,7 +78,7 @@ driver_version=$(
         }
     ' "$SUMMARY_OUTPUT"
 )
-device_count=$(awk '/^GPU#[0-9]+[[:space:]]/ { count++ } END { print count + 0 }' "$LIST_OUTPUT")
+device_count=$(awk '/^[[:space:]]*GPU#[0-9]+[[:space:]]/ { count++ } END { print count + 0 }' "$LIST_OUTPUT")
 
 if [ "$device_count" -eq 0 ]; then
     printf 'STATUS\t1\tpartial\t%s\t%s\tmx-smi available but no MetaX devices parsed%s\n' \
@@ -65,19 +90,27 @@ printf 'STATUS\t1\tok\t%s\t%s\tmx-smi available; devices=%s%s\n' \
     "$VENDOR" "$COLLECTOR" "$device_count" "$summary_warning"
 
 awk -v vendor="$VENDOR" -v driver="$driver_version" '
-    /^GPU#[0-9]+[[:space:]]/ {
-        gpu_index = $1
+    /^[[:space:]]*GPU#[0-9]+[[:space:]]/ {
+        line = $0
+        sub(/^[[:space:]]*/, "", line)
+        split(line, fields, /[[:space:]]+/)
+        gpu_index = fields[1]
         sub(/^GPU#/, "", gpu_index)
-        name = $2
-        pci = $3
-        state = $4
-        uuid = $0
-        sub(/^.*UUID:[[:space:]]*/, "", uuid)
-        sub(/\).*$/, "", uuid)
-        if (uuid != "") {
+        name = fields[2]
+        pci = fields[3]
+        state = fields[4]
+        uuid = ""
+        if (line ~ /UUID:[[:space:]]*/) {
+            uuid = line
+            sub(/^.*UUID:[[:space:]]*/, "", uuid)
+            sub(/\).*$/, "", uuid)
+        }
+        if (uuid != "" && uuid != "[N/A]") {
             key = "metax:" uuid
+        } else if (pci != "" && pci != "[N/A]") {
+            key = "metax:pci:" pci
         } else {
-            key = "metax:index-" gpu_index
+            key = "metax:index:" gpu_index
         }
         message = "state=" state "; source=mx-smi -L"
         printf "DEVICE\t1\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \

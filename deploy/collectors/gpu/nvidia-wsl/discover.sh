@@ -23,9 +23,8 @@ set -eu
 COLLECTOR="nvidia"
 VENDOR="nvidia"
 
-# ── Hardcoded absolute path ──
-# Change this to match your environment (e.g. /usr/bin/nvidia-smi).
-NVIDIA_SMI="/usr/lib/wsl/lib/nvidia-smi"
+# Optional per-collector environment override; defaults to the WSL path.
+NVIDIA_SMI="${NVIDIA_SMI:-/usr/lib/wsl/lib/nvidia-smi}"
 
 if [ ! -x "$NVIDIA_SMI" ]; then
     printf 'STATUS\t1\tnot_available\t%s\t%s\tnvidia-smi not executable: %s\n' \

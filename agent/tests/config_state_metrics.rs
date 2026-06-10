@@ -3,7 +3,7 @@ use std::fs;
 use lightai_agent::config::Config;
 use lightai_agent::heartbeat;
 use lightai_agent::metrics::MetricsCollector;
-use lightai_agent::models::AgentConfig;
+use lightai_agent::models::{AgentRuntimeConfig, RuntimeGpuCollectorsConfig, RuntimeLoggingConfig};
 use lightai_agent::state::{self, AgentState};
 
 #[test]
@@ -29,6 +29,27 @@ state_path = "data/test-agent-state.toml"
     assert_eq!(config.state_path, "data/test-agent-state.toml");
 
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn agent_logging_file_defaults_and_validates_safe_basename() {
+    assert_eq!(Config::default().log_file, "lightai-agent.log");
+
+    let configured = Config::from_toml(
+        r#"
+[logging]
+file = "agent-debug.log"
+"#,
+    )
+    .unwrap();
+    assert_eq!(configured.log_file, "agent-debug.log");
+
+    for invalid in ["", "../agent.log", "/tmp/agent.log", "logs/agent.log", "."] {
+        let error = Config::from_toml(&format!("[logging]\nfile = {invalid:?}\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("logging.file"), "{invalid}: {error}");
+    }
 }
 
 #[test]
@@ -102,27 +123,75 @@ fn runtime_config_applies_server_config_and_reports_effective_values() {
     let config = Config::default();
     let mut runtime = heartbeat::RuntimeConfig::from_config(&config);
 
-    runtime.apply_server_config(Some(AgentConfig {
-        config_version: 2,
-        heartbeat_interval_secs: 30,
-        metrics_sample_interval_secs: 60,
-        task_poll_interval_secs: 15,
-        config_refresh_interval_secs: 60,
-        command_timeout_secs: 7,
-        environment_check_timeout_secs: 8,
-        allowed_model_dirs: vec!["/models".to_string()],
-        collector_timeout_secs: 9,
-        collector_max_output_bytes: 4096,
-        log_policy: Default::default(),
-        last_config_updated_at: Some(1_700_000_000),
-    }));
+    runtime
+        .apply_server_config(Some(AgentRuntimeConfig {
+            config_version: 2,
+            heartbeat_interval_secs: 30,
+            metrics_sample_interval_secs: 60,
+            task_poll_interval_secs: 7,
+            config_refresh_interval_secs: 31,
+            command_timeout_secs: 7,
+            environment_check_timeout_secs: 8,
+            allowed_model_dirs: vec!["/models".to_string()],
+            collector_timeout_secs: 9,
+            collector_max_output_bytes: 4096,
+            logging: RuntimeLoggingConfig {
+                level: "debug".to_string(),
+                max_size_mb: 100,
+                retention_days: 14,
+                max_files: 20,
+            },
+            gpu_collectors: RuntimeGpuCollectorsConfig {
+                mode: "explicit".to_string(),
+                enabled: vec!["metax".to_string()],
+                disabled: vec!["nvidia-wsl".to_string()],
+                env: [(
+                    "metax".to_string(),
+                    [("MX_SMI".to_string(), "/usr/bin/mx-smi".to_string())]
+                        .into_iter()
+                        .collect(),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            last_config_updated_at: Some(1_700_000_000),
+        }))
+        .unwrap();
 
-    let effective = runtime.to_agent_config();
+    let effective = runtime.to_effective_runtime_config();
     assert_eq!(effective.config_version, 2);
     assert_eq!(effective.heartbeat_interval_secs, 30);
+    assert_eq!(effective.task_poll_interval_secs, 7);
+    assert_eq!(effective.config_refresh_interval_secs, 31);
     assert_eq!(effective.metrics_sample_interval_secs, 60);
     assert_eq!(effective.allowed_model_dirs, vec!["/models"]);
+    assert_eq!(effective.logging.level, "debug");
+    assert_eq!(effective.gpu_collectors.enabled, vec!["metax"]);
+    assert_eq!(
+        effective.gpu_collectors.env_keys["metax"],
+        vec!["MX_SMI".to_string()]
+    );
     assert_eq!(effective.last_config_updated_at, Some(1_700_000_000));
+}
+
+#[test]
+fn invalid_server_runtime_config_preserves_previous_effective_config() {
+    let mut runtime = heartbeat::RuntimeConfig::from_config(&Config::default());
+    let previous = runtime.to_effective_runtime_config();
+    let invalid = AgentRuntimeConfig {
+        config_version: 2,
+        heartbeat_interval_secs: 1,
+        ..AgentRuntimeConfig::default()
+    };
+
+    assert!(runtime.apply_server_config(Some(invalid)).is_err());
+    let effective = runtime.to_effective_runtime_config();
+    assert_eq!(
+        effective.heartbeat_interval_secs,
+        previous.heartbeat_interval_secs
+    );
+    assert_eq!(effective.applied_status, "failed");
+    assert!(effective.last_apply_error.is_some());
 }
 
 fn unique_temp_path(name: &str) -> std::path::PathBuf {
