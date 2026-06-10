@@ -419,13 +419,22 @@ lightai-agent collector inspect /opt/lightai/collectors/gpu/nvidia-wsl
 Agent 通过 heartbeat 从 Server 拉取 `collector_registry` 列表（`id + version` 唯一键）。
 Web「采集器登记」页面支持查看已登记采集器；登记新采集器和启用/禁用切换限制为 **admin only**。
 
-### 当前 NVIDIA 实现
+### 当前 NVIDIA 和 MetaX 示例
 
 **示例目录**：`deploy/collectors/gpu/nvidia-wsl/`
 
 - `collector.toml`：id="nvidia", vendor="nvidia", version="1.0.0"
 - `discover.sh`：通过 `nvidia-smi --query-gpu=index,name,uuid,pci.bus_id,driver_version` 输出 DEVICE TSV 行
 - `metrics.sh`：通过 `nvidia-smi --query-gpu=uuid,memory.total,...` 输出 METRIC TSV 行
+
+**MetaX 示例目录**：`deploy/collectors/gpu/metax/`
+
+- `collector.toml`：id="metax", vendor="metax"，hash 字段保持模板空值
+- `discover.sh`：读取 `mx-smi -L`，输出 index、型号、UUID、PCI bus 和可用状态；从 `mx-smi` 摘要提取 Kernel Mode Driver Version
+- `metrics.sh`：读取 `mx-smi` 摘要，输出显存 used/total/free、GPU 利用率、温度、功耗和设备状态
+- 节点必须已安装并可执行 `mx-smi`；collector 不安装驱动、MACA、mcPyTorch 或其他系统依赖
+- 本地测试使用脱敏 fixture，不要求本机存在 MetaX GPU
+- `discover_sha256` / `metrics_sha256` 留空不会产生 inspect warning；inspect 或 Server CLI 会计算实际 hash
 
 ### 后续支持国产卡
 
@@ -439,7 +448,7 @@ Web「采集器登记」页面支持查看已登记采集器；登记新采集�
 | 厂商 | 预期命令 | 状态 |
 |------|----------|------|
 | NVIDIA | `nvidia-smi` | 已实现（脚本 collector） |
-| 沐曦 | `mx-smi` | 未实现，需真实硬件 |
+| 沐曦 | `mx-smi` | 已提供 fixture 验证的脚本示例；仍需真实硬件验收 |
 | 昇腾 | `npu-smi` | 未实现，需真实硬件 |
 | 海光 | `hy-smi` | 未实现，需真实硬件 |
 

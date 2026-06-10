@@ -1,0 +1,15 @@
+id = "metax"
+vendor = "metax"
+name = "MetaX GPU Collector"
+version = "1.0.0"
+description = "MetaX GPU collector via mx-smi"
+
+discover = "discover.sh"
+metrics = "metrics.sh"
+
+# Optional template fields. inspect/register/sync compute hashes from scripts.
+discover_sha256 = ""
+metrics_sha256 = ""
+
+enabled = true
+priority = 100

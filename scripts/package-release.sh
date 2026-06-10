@@ -52,6 +52,8 @@ chmod +x "${RELEASE_DIR}/scripts/init-server.sh"
 chmod +x "${RELEASE_DIR}/scripts/init-agent.sh"
 chmod +x "${RELEASE_DIR}/collectors/gpu/nvidia-wsl/discover.sh"
 chmod +x "${RELEASE_DIR}/collectors/gpu/nvidia-wsl/metrics.sh"
+chmod +x "${RELEASE_DIR}/collectors/gpu/metax/discover.sh"
+chmod +x "${RELEASE_DIR}/collectors/gpu/metax/metrics.sh"
 
 # ── 4. Generate start/stop scripts ──
 echo "[4/7] Generating start/stop scripts..."
