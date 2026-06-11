@@ -7,6 +7,7 @@ use axum::{routing::delete, routing::get, routing::post, routing::put, Json, Rou
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tower_http::services::ServeDir;
+use tracing::Instrument;
 
 use crate::domain;
 use crate::models::{
@@ -95,6 +96,10 @@ pub fn app_with_web(
         .route("/api/agent/register", post(register_agent))
         .route("/api/agent/heartbeat", post(agent_heartbeat))
         .route(
+            "/api/agent/runtime-config/{node_id}",
+            get(agent_runtime_config),
+        )
+        .route(
             "/api/agent/collector-registry",
             get(agent_collector_registry),
         )
@@ -121,6 +126,10 @@ pub fn app_with_web(
         .route(
             "/api/nodes/{node_id}/runtime-environments",
             get(list_node_runtime_environments).post(create_runtime_environment),
+        )
+        .route(
+            "/api/nodes/{node_id}/docker/images",
+            get(list_node_docker_images),
         )
         .route(
             "/api/runtime-environments/{id}",
@@ -227,6 +236,7 @@ pub fn app_with_web(
                 .delete(api_not_found)
                 .patch(api_not_found),
         )
+        .layer(middleware::from_fn(log_api_request))
         .with_state(pool);
     if let Some(dist_dir) = &web_dist_dir {
         // ServeDir handles static assets.  SPA deep routes that don't match a file
@@ -238,6 +248,26 @@ pub fn app_with_web(
         tracing::info!(dist_dir, "serving web static files with SPA fallback");
     }
     router
+}
+
+async fn log_api_request(request: axum::http::Request<Body>, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let span = tracing::info_span!("api_request", method = %method, path = %path);
+    let response = next.run(request).instrument(span).await;
+    let status = response.status();
+    if !status.is_success() {
+        tracing::warn!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            duration_ms = started.elapsed().as_millis(),
+            error_summary = "request returned non-success status",
+            "api_request_failed"
+        );
+    }
+    response
 }
 
 #[derive(Clone)]
@@ -781,7 +811,7 @@ async fn register_agent(
         &repository::server_log_policy(&pool)
             .await
             .unwrap_or_default(),
-        "lightai-server.log",
+        crate::platform_log::SERVER_SERVICE_LOG_FILE,
         "info",
         &format!("Agent registered successfully node_id={}", response.node_id),
     )
@@ -817,20 +847,41 @@ async fn agent_heartbeat(
     let collector_registry = repository::list_collector_registry(&pool)
         .await
         .unwrap_or_default();
-    let desired_runtime_config = repository::desired_runtime_config(&pool, &node_id).await?;
+    let runtime_config = repository::runtime_config_metadata(&pool, &node_id).await?;
     tracing::debug!(
         node_id = %node_id,
         received_config_version,
-        server_config_version = desired_runtime_config.config_version,
-        config_update_returned = received_config_version != Some(desired_runtime_config.config_version),
+        server_config_version = runtime_config.config_version,
+        config_update_required = received_config_version != Some(runtime_config.config_version),
         gpu_device_count,
         duration_ms = started.elapsed().as_millis(),
         "agent_heartbeat"
     );
     Ok(Json(HeartbeatResponse {
         status: "ok",
-        desired_runtime_config,
+        runtime_config,
         collector_registry,
+    }))
+}
+
+async fn agent_runtime_config(
+    State(pool): State<SqlitePool>,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<crate::models::AgentRuntimeConfigFetchResponse>, ApiError> {
+    let token = bearer_token(&headers).ok_or(ApiError::Unauthorized)?;
+    if !repository::authenticate_node(&pool, &node_id, token).await? {
+        return Err(ApiError::Unauthorized);
+    }
+    let desired_runtime_config = repository::desired_runtime_config_update(&pool, &node_id).await?;
+    let metadata = crate::models::RuntimeConfigMetadata {
+        config_version: desired_runtime_config.config_version,
+        config_updated_at: desired_runtime_config.last_config_updated_at,
+        config_hash: repository::runtime_config_hash(&desired_runtime_config)?,
+    };
+    Ok(Json(crate::models::AgentRuntimeConfigFetchResponse {
+        metadata,
+        desired_runtime_config,
     }))
 }
 
@@ -868,13 +919,17 @@ async fn read_logs(
             source_type: "server".to_string(),
             node_id: None,
             instance_id: None,
-            content: crate::platform_log::read_tail(
-                &repository::server_log_policy(&pool).await?,
-                "lightai-server.log",
-                max_bytes,
-            )
-            .await?,
-            message: Some("Server log loaded".to_string()),
+            content: {
+                let policy = repository::server_log_policy(&pool).await?;
+                crate::platform_log::read_tail(&policy, &policy.log_file, max_bytes).await?
+            },
+            message: {
+                let policy = repository::server_log_policy(&pool).await?;
+                Some(format!(
+                    "Official main log: {}/{}",
+                    policy.log_dir, policy.log_file
+                ))
+            },
         })),
         "agent" => {
             let node_id = query.node_id.as_deref().ok_or_else(|| {
@@ -885,7 +940,10 @@ async fn read_logs(
                 node_id: Some(node_id.to_string()),
                 instance_id: None,
                 content: domain::read_agent_log(&pool, node_id, max_bytes).await?,
-                message: Some("Agent log loaded".to_string()),
+                message: Some(
+                    "Official Agent main log (path resolved from the Agent TOML configuration)"
+                        .to_string(),
+                ),
             }))
         }
         "instance" => {
@@ -933,8 +991,11 @@ async fn get_server_log_policy(
 async fn update_server_log_policy(
     State(pool): State<SqlitePool>,
     Extension(user): Extension<AuthUser>,
-    Json(request): Json<LogPolicy>,
+    Json(mut request): Json<LogPolicy>,
 ) -> Result<Json<LogPolicy>, ApiError> {
+    let configured = repository::server_log_policy(&pool).await?;
+    request.log_dir = configured.log_dir;
+    request.log_file = configured.log_file;
     let policy = match repository::update_server_log_policy(&pool, request).await {
         Ok(policy) => policy,
         Err(error) => {
@@ -1091,6 +1152,13 @@ async fn list_node_runtime_environments(
     Ok(Json(
         domain::list_runtime_environments(&pool, Some(&node_id)).await?,
     ))
+}
+
+async fn list_node_docker_images(
+    State(pool): State<SqlitePool>,
+    Path(node_id): Path<String>,
+) -> Result<Json<crate::models::DockerImageListResponse>, ApiError> {
+    Ok(Json(domain::list_docker_images(&pool, &node_id).await?))
 }
 
 async fn create_runtime_environment(
@@ -1636,7 +1704,7 @@ async fn report_frontend_error(
         &repository::server_log_policy(&pool)
             .await
             .unwrap_or_default(),
-        "lightai-server.log",
+        crate::platform_log::SERVER_SERVICE_LOG_FILE,
         "warn",
         &format!("Frontend error: {message}"),
     )
@@ -1845,6 +1913,7 @@ enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    GatewayTimeout(String),
     Internal(anyhow::Error),
 }
 
@@ -1860,6 +1929,7 @@ impl From<domain::DomainError> for ApiError {
             domain::DomainError::BadRequest(message) => Self::BadRequest(message),
             domain::DomainError::NotFound(message) => Self::NotFound(message),
             domain::DomainError::Conflict(message) => Self::Conflict(message),
+            domain::DomainError::Timeout(message) => Self::GatewayTimeout(message),
             domain::DomainError::Internal(error) => Self::Internal(error),
         }
     }
@@ -1908,13 +1978,21 @@ impl IntoResponse for ApiError {
                 }),
             )
                 .into_response(),
+            Self::GatewayTimeout(message) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ErrorResponse {
+                    error: "gateway_timeout",
+                    message: Some(message),
+                }),
+            )
+                .into_response(),
             Self::Internal(error) => {
-                tracing::error!(%error, "api request failed");
+                tracing::error!(error = %format!("{error:#}"), "api request failed");
                 // fire-and-forget: into_response is not async, cannot await
                 std::mem::drop(tokio::spawn(async move {
                     let _ = crate::platform_log::append(
                         &crate::platform_log::global(),
-                        "lightai-server.log",
+                        crate::platform_log::SERVER_SERVICE_LOG_FILE,
                         "error",
                         &format!("API internal error: {error}"),
                     )

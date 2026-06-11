@@ -26,7 +26,7 @@ HAS_FROM="false"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --suffix) shift 2 ;;  # ignore caller's suffix, always use glibc2.28
-        --from-release) FORWARD_ARGS+=("$1" "$2"); HAS_FROM="true"; shift 2 ;;
+        --from-release) FORWARD_ARGS+=("$1" "${2:-}"); HAS_FROM="true"; shift 2 ;;
         *) FORWARD_ARGS+=("$1"); shift ;;
     esac
 done
@@ -46,11 +46,10 @@ docker build -t "${IMAGE_TAG}" -f "${DOCKERFILE}" "${PROJECT_ROOT}"
 
 # ── 2. Compile + generate update inside container ──
 echo "[2/3] 在容器内编译并调用 scripts/package-patch.sh..."
-docker run --rm \
-    -v "${PROJECT_ROOT}:/build" \
-    -v "${CARGO_HOME:-${HOME}/.cargo}/registry:/usr/local/cargo/registry" \
-    "${IMAGE_TAG}" \
-    bash -c "
+
+# Use a quoted heredoc so the host shell does NOT expand anything inside.
+# Pass forwarding args as positional parameters via -- "$@".
+INNER_SCRIPT=$(cat <<'INNEREOF'
 set -euo pipefail
 echo '=== Build environment ==='
 gcc --version | head -1
@@ -76,8 +75,15 @@ cd web && npm ci && npm run build && cd ..
 
 echo ''
 echo '=== cumulative update package ==='
-bash scripts/package-patch.sh ${FORWARD_ARGS[@]}
-"
+bash scripts/package-patch.sh "$@"
+INNEREOF
+)
+
+docker run --rm \
+    -v "${PROJECT_ROOT}:/build" \
+    -v "${CARGO_HOME:-${HOME}/.cargo}/registry:/usr/local/cargo/registry" \
+    "${IMAGE_TAG}" \
+    bash -c "${INNER_SCRIPT}" -- "${FORWARD_ARGS[@]}"
 
 # ── 3. Done ──
 echo "[3/3] Done."

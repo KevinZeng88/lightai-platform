@@ -153,19 +153,10 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
     let node_id = registered["node_id"].as_str().unwrap();
     let token = registered["agent_token"].as_str().unwrap();
 
-    assert_eq!(registered["desired_runtime_config"]["config_version"], 1);
-    assert_eq!(
-        registered["desired_runtime_config"]["heartbeat_interval_secs"],
-        15
-    );
-    assert_eq!(
-        registered["desired_runtime_config"]["metrics_sample_interval_secs"],
-        15
-    );
-    assert_eq!(
-        registered["desired_runtime_config"]["task_poll_interval_secs"],
-        15
-    );
+    assert_eq!(registered["runtime_config"]["config_version"], 1);
+    assert!(registered["runtime_config"]["config_hash"]
+        .as_str()
+        .is_some());
 
     let (status, _) = request(
         app.clone(),
@@ -245,7 +236,11 @@ async fn agent_register_and_heartbeat_exchange_config_and_report_effective_confi
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(heartbeat["desired_runtime_config"]["config_version"], 1);
+    assert_eq!(heartbeat["config_version"], 1);
+    assert_eq!(
+        heartbeat["config_hash"],
+        registered["runtime_config"]["config_hash"]
+    );
 
     let (status, nodes) = request(app, "GET", "/api/nodes", None).await;
     assert_eq!(status, StatusCode::OK);

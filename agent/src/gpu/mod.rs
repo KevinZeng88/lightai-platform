@@ -158,7 +158,7 @@ async fn collect_via_dirs(
         collector_total: dirs.len(),
         ..CollectionSummary::default()
     };
-    tracing::info!(
+    tracing::debug!(
         collector_root = %config.root.display(),
         mode = ?config.mode,
         scanned_dir_count = dirs.len(),
@@ -541,7 +541,7 @@ async fn collect_via_dirs(
         _ => "failed",
     }
     .to_string();
-    tracing::info!(
+    tracing::debug!(
         collector_total = summary.collector_total,
         collector_allowed = summary.collector_allowed,
         collector_executed = summary.collector_executed,

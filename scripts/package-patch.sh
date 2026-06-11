@@ -515,9 +515,35 @@ else
 fi
 echo "  release-index updated (latest=${TARGET_VERSION})"
 
-# ═══════════════════════════════════════════════════════════════════════
-# Generate apply-patch.sh (embedded in the update package)
-# ═══════════════════════════════════════════════════════════════════════
+# =====================================================================
+# Generate apply-time metadata files (no jq required on target)
+# =====================================================================
+
+# patch-meta.env -- shell-sourcable variables for apply-patch.sh
+cat > "${UPDATE_DIR}/patch-meta.env" << METADONE
+BASE_VERSION='${BASE_VERSION}'
+TARGET_VERSION='${TARGET_VERSION}'
+BASE_COMMIT='${BASE_COMMIT}'
+PAYLOAD_MODE='${PAYLOAD_MODE}'
+CONFIG_REQUIRES_MANUAL_MERGE='${CONFIG_REQUIRES_MANUAL_MERGE}'
+CREATED_AT='${BUILD_TIME}'
+REQUIRES_FULL_RELEASE='lightai-platform-${BASE_VERSION}-linux-x86_64-${ARG_SUFFIX}'
+METADONE
+
+# patch-files.tsv -- TAB-separated: REL_PATH SHA256
+echo "${UPDATE_SCOPE_FILES}" | jq -r 'to_entries[] | "\(.key)\t\(.value)"' > "${UPDATE_DIR}/patch-files.tsv"
+
+# removed-files.txt -- one path per line
+echo "${REMOVED_FILES}" | jq -r '.[]' > "${UPDATE_DIR}/removed-files.txt"
+
+# config-templates.txt if there are config template changes
+jq -r '.[]' <<< "${CHANGED_CONFIG_TEMPLATES}" > "${UPDATE_DIR}/config-templates.txt" 2>/dev/null || true
+
+echo "  apply-time metadata files generated"
+
+# =====================================================================
+# Generate apply-patch.sh (no jq dependency)
+# =====================================================================
 
 cat > "${UPDATE_DIR}/apply-patch.sh" << 'APPLYSCRIPT'
 #!/usr/bin/env bash
@@ -525,11 +551,8 @@ set -euo pipefail
 
 # ── apply-patch.sh ──
 # Applies a cumulative update package to a LightAI Platform installation.
-#
-# Requirements:
-#   - Installation has .release-state.json
-#   - base_release must match the update's base_version
-#   - current_version must be less than the update's target_version
+# Requires: bash, cp, mv, rm, mkdir, find, sed, date, sha256sum.
+# Does NOT require jq — all metadata is pre-rendered as simple text files.
 #
 # Usage: bash apply-patch.sh [INSTALL_DIR]
 
@@ -541,32 +564,45 @@ echo "=== LightAI Platform Cumulative Update Installer ==="
 echo "  install dir: ${INSTALL_DIR}"
 echo "  update dir:  ${PATCH_DIR}"
 
-MANIFEST="${PATCH_DIR}/patch-manifest.json"
+# ── Load patch metadata (simple key=value, no jq needed) ──
+META="${PATCH_DIR}/patch-meta.env"
 TARGET_MANIFEST="${PATCH_DIR}/target-manifest.json"
-
-if [ ! -f "${MANIFEST}" ]; then
-    echo "ERROR: patch-manifest.json not found" >&2; exit 1
+if [ ! -f "${META}" ]; then
+    echo "ERROR: patch-meta.env not found in ${PATCH_DIR}" >&2; exit 1
 fi
-
-TARGET_VERSION=$(jq -r '.target_version' "${MANIFEST}")
-BASE_VERSION=$(jq -r '.base_version' "${MANIFEST}")
-CONFIG_MERGE=$(jq -r '.config_requires_manual_merge' "${MANIFEST}")
+# shellcheck disable=SC1090
+source "${META}"
 
 echo "  target: ${TARGET_VERSION}"
 echo "  base:   ${BASE_VERSION}"
 
+# ── Helper: extract a string value from a flat JSON object (no jq) ──
+_json_get() {
+    sed -n 's/.*"'"${1}"'":"\([^"]*\)".*/\1/p' "${2}" | head -1
+}
+
 # ── 1. Version check ──
 STATE_FILE="${INSTALL_DIR}/.release-state.json"
-if [ ! -f "${STATE_FILE}" ]; then
-    echo "WARNING: .release-state.json not found in ${INSTALL_DIR}"
+STATE_TXT="${INSTALL_DIR}/.release-state"
+
+if [ -f "${STATE_TXT}" ]; then
+    # shellcheck disable=SC1090
+    source "${STATE_TXT}"
+    CURRENT_VERSION="${current_version:-}"
+    CURRENT_BASE="${base_release:-${CURRENT_VERSION}}"
+elif [ -f "${STATE_FILE}" ]; then
+    CURRENT_VERSION=$(_json_get "current_version" "${STATE_FILE}")
+    CURRENT_BASE=$(_json_get "base_release" "${STATE_FILE}")
+    CURRENT_BASE="${CURRENT_BASE:-${CURRENT_VERSION}}"
+else
+    echo "WARNING: no .release-state found in ${INSTALL_DIR}"
     echo "  Cannot verify version compatibility. The update will proceed but"
     echo "  you should reinstall from the full release if problems occur."
     read -r -p "Continue anyway? [y/N] " yn
     if [ "${yn}" != "y" ] && [ "${yn}" != "Y" ]; then echo "Aborted."; exit 1; fi
-else
-    CURRENT_VERSION=$(jq -r '.current_version' "${STATE_FILE}")
-    CURRENT_BASE=$(jq -r '.base_release // .current_version' "${STATE_FILE}")
+fi
 
+if [ -n "${CURRENT_VERSION:-}" ] && [ -n "${CURRENT_BASE:-}" ]; then
     if [ "${CURRENT_BASE}" != "${BASE_VERSION}" ]; then
         echo "ERROR: base release mismatch" >&2
         echo "  installed base_release: ${CURRENT_BASE}" >&2
@@ -574,7 +610,6 @@ else
         exit 1
     fi
 
-    # parse_semver embedded for this script.
     _parse() { local v="${1#v}"; echo "${v%%.*} $(echo "${v#*.}" | cut -d. -f1) $(echo "${v}" | awk -F. '{print $3}' | sed 's/-.*//')"; }
     _lt() {
         local a1 a2 a3 b1 b2 b3
@@ -594,19 +629,28 @@ else
         echo "  Downgrades are not supported by this update." >&2
         exit 1
     fi
-
     echo "  version check: ${CURRENT_VERSION} < ${TARGET_VERSION} (base=${CURRENT_BASE}) OK"
 fi
 
 # ── 2. Verify checksums ──
 echo ""
 echo "[2/8] Verifying update integrity..."
-jq -r '.checksums | to_entries[] | "\(.key) \(.value)"' "${MANIFEST}" | while read -r rel expected; do
-    actual=$(sha256sum "${PATCH_DIR}/${rel}" | awk '{print $1}')
-    if [ "${actual}" != "${expected}" ]; then
-        echo "CHECKSUM FAILED: ${rel}" >&2; exit 1
-    fi
-done
+CHECKSUMS="${PATCH_DIR}/checksums.txt"
+if [ -f "${CHECKSUMS}" ]; then
+    FAIL=0
+    while read -r rel expected || [ -n "${rel}" ]; do
+        [ -z "${rel}" ] && continue
+        f="${PATCH_DIR}/${rel}"
+        if [ -f "${f}" ]; then
+            actual=$(sha256sum "${f}" | awk '{print $1}')
+            if [ "${actual}" != "${expected}" ]; then
+                echo "CHECKSUM FAILED: ${rel}" >&2
+                FAIL=1
+            fi
+        fi
+    done < "${CHECKSUMS}"
+    if [ "${FAIL}" -ne 0 ]; then exit 1; fi
+fi
 echo "  checksums: OK"
 
 # ── 3. Backup ──
@@ -615,58 +659,69 @@ echo "[3/8] Backing up current state..."
 BACKUP_DIR="${INSTALL_DIR}/.patch-backups/${BASE_VERSION}-to-${TARGET_VERSION}-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "${BACKUP_DIR}"
 [ -f "${STATE_FILE}" ] && cp "${STATE_FILE}" "${BACKUP_DIR}/.release-state.json"
+[ -f "${STATE_TXT}" ] && cp "${STATE_TXT}" "${BACKUP_DIR}/.release-state"
 
-jq -r '.update_scope_files | keys[]' "${MANIFEST}" 2>/dev/null | while IFS= read -r rel; do
-    src="${INSTALL_DIR}/${rel}"
-    if [ -f "${src}" ]; then
-        mkdir -p "$(dirname "${BACKUP_DIR}/${rel}")"
-        cp "${src}" "${BACKUP_DIR}/${rel}"
-    fi
-done || true
+if [ -f "${PATCH_DIR}/patch-files.tsv" ]; then
+    while IFS=$'\t' read -r rel _ || [ -n "${rel}" ]; do
+        [ -z "${rel}" ] && continue
+        src="${INSTALL_DIR}/${rel}"
+        if [ -f "${src}" ]; then
+            mkdir -p "$(dirname "${BACKUP_DIR}/${rel}")"
+            cp "${src}" "${BACKUP_DIR}/${rel}"
+        fi
+    done < "${PATCH_DIR}/patch-files.tsv"
+fi
 echo "  backup: ${BACKUP_DIR}"
 
 # ── 4. Apply file changes ──
 echo ""
 echo "[4/8] Applying file changes..."
 
-jq -r '.update_scope_files | keys[]' "${MANIFEST}" 2>/dev/null | while IFS= read -r rel; do
-    src="${PATCH_DIR}/files/${rel}"
-    dest="${INSTALL_DIR}/${rel}"
-    if [ ! -f "${src}" ]; then continue; fi
-    case "${rel}" in
-        lightai-server.toml|lightai-agent.toml|.env|.env.*|config/*.toml|config/*.yml|config/*.yaml)
-            if [ -f "${dest}" ]; then
-                cp "${src}" "${dest}.new"
-                echo "  [CONFIG] ${rel} → ${rel}.new (preserved existing)"
-                continue
-            fi
-            ;;
-        config/*.example.*|config/*.template.*) ;;  # templates can be overwritten
-    esac
-    mkdir -p "$(dirname "${dest}")"
-    cp "${src}" "${dest}"
-    case "${rel}" in bin/*|scripts/*.sh|collectors/**/*.sh) chmod +x "${dest}" 2>/dev/null || true ;; esac
-    echo "  [UPDATED] ${rel}"
-done || true
+if [ -f "${PATCH_DIR}/patch-files.tsv" ]; then
+    while IFS=$'\t' read -r rel sha || [ -n "${rel}" ]; do
+        [ -z "${rel}" ] && continue
+        src="${PATCH_DIR}/files/${rel}"
+        dest="${INSTALL_DIR}/${rel}"
+        if [ ! -f "${src}" ]; then continue; fi
+        case "${rel}" in
+            lightai-server.toml|lightai-agent.toml|.env|.env.*|config/*.toml|config/*.yml|config/*.yaml)
+                if [ -f "${dest}" ]; then
+                    cp "${src}" "${dest}.new"
+                    echo "  [CONFIG] ${rel} -> ${rel}.new (preserved existing)"
+                    continue
+                fi
+                ;;
+            config/*.example.*|config/*.template.*) ;;  # templates overwrite OK
+        esac
+        mkdir -p "$(dirname "${dest}")"
+        cp "${src}" "${dest}"
+        case "${rel}" in bin/*|scripts/*.sh|collectors/**/*.sh) chmod +x "${dest}" 2>/dev/null || true ;; esac
+        echo "  [UPDATED] ${rel}"
+    done < "${PATCH_DIR}/patch-files.tsv"
+fi
 
 # ── 5. Remove deleted files ──
 echo ""
 echo "[5/8] Processing removed files..."
-jq -r '.removed_files[]' "${MANIFEST}" 2>/dev/null | while IFS= read -r rel; do
-    dest="${INSTALL_DIR}/${rel}"
-    if [ -f "${dest}" ]; then
-        echo "  [REMOVED] ${rel}"
-        rm -f "${dest}"
-    fi
-done || true
+if [ -f "${PATCH_DIR}/removed-files.txt" ]; then
+    while read -r rel || [ -n "${rel}" ]; do
+        [ -z "${rel}" ] && continue
+        dest="${INSTALL_DIR}/${rel}"
+        if [ -f "${dest}" ]; then
+            echo "  [REMOVED] ${rel}"
+            rm -f "${dest}"
+        fi
+    done < "${PATCH_DIR}/removed-files.txt"
+fi
 
 # ── 6. Config merge notice ──
-if [ "${CONFIG_MERGE}" = "true" ]; then
+if [ "${CONFIG_REQUIRES_MANUAL_MERGE}" = "true" ] && [ -f "${PATCH_DIR}/config-templates.txt" ]; then
     echo ""
     echo "[6/8] Config templates changed:"
-    jq -r '.changed_config_templates[]' "${MANIFEST}" 2>/dev/null | while IFS= read -r rel; do
+    while read -r rel || [ -n "${rel}" ]; do
+        [ -z "${rel}" ] && continue
         echo "  - ${rel}"
-    done || true
+    done < "${PATCH_DIR}/config-templates.txt"
     echo "  Review .new files and merge manually if needed."
 fi
 
@@ -677,22 +732,31 @@ if [ -f "${TARGET_MANIFEST}" ]; then
     cp "${TARGET_MANIFEST}" "${INSTALL_DIR}/release-manifest.json"
 fi
 
+INSTALLED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# Write simple text state file for future apply-patch.sh runs (no jq needed).
+cat > "${STATE_TXT}" << STATEEOF
+current_version=${TARGET_VERSION}
+base_release=${BASE_VERSION}
+installed_from=update
+installed_at=${INSTALLED_AT}
+STATEEOF
+
+# Also write .release-state.json for audit / server compatibility.
 if [ -f "${STATE_FILE}" ]; then
-    EXISTING_UPDATES=$(jq -r '.applied_updates // []' "${STATE_FILE}")
-    jq -n -c --arg version "${TARGET_VERSION}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --argjson existing "${EXISTING_UPDATES}" \
-        '{
-            current_version: $version,
-            installed_from: "update",
-            installed_at: $at,
-            git_commit: (.git_commit // ""),
-            base_release: (.base_release // $version),
-            applied_updates: ($existing + [$version])
-        }' "${STATE_FILE}" > "${STATE_FILE}.tmp"
-    mv "${STATE_FILE}.tmp" "${STATE_FILE}"
+    OLD_UPDATES=$(_json_get "applied_updates" "${STATE_FILE}")
+    OLD_UPDATES="${OLD_UPDATES:-[]}"
+    if [ "${OLD_UPDATES}" = "[]" ]; then
+        NEW_UPDATES='["'"${TARGET_VERSION}"'"]'
+    else
+        NEW_UPDATES=$(echo "${OLD_UPDATES}" | sed 's/]$/, "'"${TARGET_VERSION}"'"]/')
+    fi
+    cat > "${STATE_FILE}" << STATEEOF
+{"current_version":"${TARGET_VERSION}","installed_from":"update","installed_at":"${INSTALLED_AT}","git_commit":"","base_release":"${BASE_VERSION}","applied_updates":${NEW_UPDATES}}
+STATEEOF
 else
-    jq -n -c --arg version "${TARGET_VERSION}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{current_version: $version, installed_from: "update", installed_at: $at, base_release: "'"${BASE_VERSION}"'", applied_updates: ["'"${TARGET_VERSION}"'"]}' > "${STATE_FILE}"
+    cat > "${STATE_FILE}" << STATEEOF
+{"current_version":"${TARGET_VERSION}","installed_from":"update","installed_at":"${INSTALLED_AT}","base_release":"${BASE_VERSION}","applied_updates":["${TARGET_VERSION}"]}
+STATEEOF
 fi
 echo "  state: ${STATE_FILE}"
 
@@ -700,19 +764,23 @@ echo "  state: ${STATE_FILE}"
 echo ""
 echo "[8/8] Generating rollback script..."
 ROLLBACK="${BACKUP_DIR}/rollback.sh"
-cat > "${ROLLBACK}" << ROLLBACK
+cat > "${ROLLBACK}" << 'ROLLBACK'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "Rolling back update ${TARGET_VERSION}..."
-echo "Restoring files from ${BACKUP_DIR} ..."
+echo "Rolling back update ..."
+BACKUP_DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALL_DIR="$(cd "${BACKUP_DIR}/../../../.." && pwd)"
 if [ -f "${BACKUP_DIR}/.release-state.json" ]; then
-    cp "${BACKUP_DIR}/.release-state.json" "${STATE_FILE}"
+    cp "${BACKUP_DIR}/.release-state.json" "${INSTALL_DIR}/.release-state.json"
 fi
-find "${BACKUP_DIR}" -type f -not -name '.release-state.json' -not -name 'rollback.sh' | while read -r f; do
-    rel="\${f#${BACKUP_DIR}/}"
-    mkdir -p "\$(dirname "${INSTALL_DIR}/\${rel}")"
-    cp "\$f" "${INSTALL_DIR}/\${rel}"
-    echo "  restored: \${rel}"
+if [ -f "${BACKUP_DIR}/.release-state" ]; then
+    cp "${BACKUP_DIR}/.release-state" "${INSTALL_DIR}/.release-state"
+fi
+find "${BACKUP_DIR}" -type f -not -name '.release-state.json' -not -name '.release-state' -not -name 'rollback.sh' | while read -r f; do
+    rel="${f#${BACKUP_DIR}/}"
+    mkdir -p "$(dirname "${INSTALL_DIR}/${rel}")"
+    cp "$f" "${INSTALL_DIR}/${rel}"
+    echo "  restored: ${rel}"
 done
 echo "Rollback complete. Restart services to apply."
 ROLLBACK
@@ -725,9 +793,27 @@ echo "  backup:  ${BACKUP_DIR}"
 echo "  rollback: ${ROLLBACK}"
 echo ""
 echo "Next: bash scripts/stop.sh && bash scripts/start-server.sh && bash scripts/start-agent.sh"
-if [ "${CONFIG_MERGE}" = "true" ]; then echo "  ⚠ Config templates changed — review .new files."; fi
+if [ "${CONFIG_REQUIRES_MANUAL_MERGE}" = "true" ]; then echo "  Config templates changed - review .new files."; fi
 APPLYSCRIPT
 chmod +x "${UPDATE_DIR}/apply-patch.sh"
+
+# Generate checksums.txt now that apply-patch.sh exists.
+{
+    sha256sum "${UPDATE_DIR}/apply-patch.sh" | awk '{print "apply-patch.sh " $1}'
+    sha256sum "${UPDATE_DIR}/patch-meta.env" | awk '{print "patch-meta.env " $1}'
+    sha256sum "${UPDATE_DIR}/patch-files.tsv" | awk '{print "patch-files.tsv " $1}'
+    if [ -f "${UPDATE_DIR}/removed-files.txt" ]; then
+        sha256sum "${UPDATE_DIR}/removed-files.txt" | awk '{print "removed-files.txt " $1}'
+    fi
+    if [ -s "${UPDATE_DIR}/config-templates.txt" ]; then
+        sha256sum "${UPDATE_DIR}/config-templates.txt" | awk '{print "config-templates.txt " $1}'
+    fi
+    while IFS= read -r -d '' f; do
+        rel="${f#${UPDATE_DIR}/files/}"
+        sha=$(sha256sum "$f" | awk '{print $1}')
+        echo "files/${rel} ${sha}"
+    done < <(find "${UPDATE_DIR}/files" -type f -print0 2>/dev/null)
+} > "${UPDATE_DIR}/checksums.txt"
 
 # ── Generate README ──
 cat > "${UPDATE_DIR}/README.md" << READMEEND

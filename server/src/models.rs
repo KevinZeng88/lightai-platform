@@ -125,7 +125,7 @@ pub struct RegisterRequest {
 pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
-    pub desired_runtime_config: AgentRuntimeConfig,
+    pub runtime_config: RuntimeConfigMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,33 +257,75 @@ fn default_collector_max_output_bytes() -> usize {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RuntimeLoggingConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_size_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RuntimeGpuCollectorsConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AgentRuntimeConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub task_poll_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub config_refresh_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_sample_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_check_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_model_dirs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collector_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collector_max_output_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<RuntimeLoggingConfigPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_collectors: Option<RuntimeGpuCollectorsConfigPatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRuntimeConfigUpdate {
+    pub config_version: i64,
+    #[serde(flatten)]
+    pub patch: AgentRuntimeConfigPatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_config_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigMetadata {
+    pub config_version: i64,
+    pub config_updated_at: Option<i64>,
+    pub config_hash: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRuntimeConfigFetchResponse {
+    #[serde(flatten)]
+    pub metadata: RuntimeConfigMetadata,
+    pub desired_runtime_config: AgentRuntimeConfigUpdate,
 }
 
 #[derive(Debug, Serialize)]
@@ -382,7 +424,8 @@ pub struct GpuMetrics {
 #[derive(Debug, Serialize)]
 pub struct HeartbeatResponse {
     pub status: &'static str,
-    pub desired_runtime_config: AgentRuntimeConfig,
+    #[serde(flatten)]
+    pub runtime_config: RuntimeConfigMetadata,
     #[serde(default)]
     pub collector_registry: Vec<CollectorRegistryEntry>,
 }
@@ -581,6 +624,24 @@ pub struct RuntimeEnvironmentListResponse {
     pub runtime_environments: Vec<RuntimeEnvironmentView>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DockerImageView {
+    pub repository: String,
+    pub tag: String,
+    pub image: String,
+    pub image_id: String,
+    pub short_id: String,
+    pub size: String,
+    pub created: String,
+    pub created_since: String,
+    pub dangling: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DockerImageListResponse {
+    pub images: Vec<DockerImageView>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ModelRequest {
     pub name: String,
@@ -659,7 +720,6 @@ pub struct AgentTaskPollRequest {
 #[derive(Debug, Serialize)]
 pub struct AgentTaskPollResponse {
     pub task: Option<AgentTaskView>,
-    pub desired_runtime_config: AgentRuntimeConfig,
 }
 
 #[derive(Debug, Serialize)]

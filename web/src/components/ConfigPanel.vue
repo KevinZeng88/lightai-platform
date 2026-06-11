@@ -179,6 +179,7 @@ import {
 } from '../api'
 import type { SecurityStatus } from '../api'
 import type { AgentRuntimeConfigPoliciesResponse, AgentRuntimeConfigPatch, NodeStatus } from '../types'
+import { normalizeRuntimePolicy } from '../utils/runtimePolicy'
 import CollectorRegistryPanel from './CollectorRegistryPanel.vue'
 
 const props = defineProps<{ role: string }>()
@@ -194,19 +195,7 @@ const roleDescriptions = [
   { role: '只读 viewer', desc: '只读查看节点、GPU、模型、Runtime、实例、日志和配置摘要，不执行写操作。' },
 ]
 
-const emptyPolicy = (): AgentRuntimeConfigPatch => ({
-  heartbeat_interval_secs: null,
-  task_poll_interval_secs: null,
-  config_refresh_interval_secs: null,
-  metrics_sample_interval_secs: null,
-  command_timeout_secs: null,
-  environment_check_timeout_secs: null,
-  allowed_model_dirs: null,
-  collector_timeout_secs: null,
-  collector_max_output_bytes: null,
-  logging: {},
-  gpu_collectors: {}
-})
+const emptyPolicy = (): AgentRuntimeConfigPatch => ({})
 
 const PolicyFields = defineComponent({
   props: {
@@ -338,7 +327,7 @@ async function loadPolicy() {
   try {
     const nextPolicies = await fetchAgentConfigPolicies()
     policies.value = nextPolicies
-    globalForm.value = policyFromConfig(nextPolicies.global.desired_runtime_config)
+    globalForm.value = structuredClone(nextPolicies.global.policy)
     ElMessage.success('策略已刷新')
   } catch (err) {
     policyError.value = err instanceof Error ? err.message : '加载策略失败'
@@ -412,7 +401,7 @@ async function loadData() {
     const [nextNodes, nextPolicies] = await Promise.all([fetchNodes(), fetchAgentConfigPolicies()])
     nodes.value = nextNodes
     policies.value = nextPolicies
-    globalForm.value = policyFromConfig(nextPolicies.global.desired_runtime_config)
+    globalForm.value = structuredClone(nextPolicies.global.policy)
     if (!selectedNodeId.value) selectedNodeId.value = nextNodes[0]?.id ?? ''
     syncNodeForm()
   } catch (err) {
@@ -432,7 +421,7 @@ function syncNodeForm() {
 async function saveGlobal() {
   savingGlobal.value = true
   try {
-    await updateGlobalAgentConfigPolicy(normalizePolicy(globalForm.value))
+    await updateGlobalAgentConfigPolicy(normalizeRuntimePolicy(globalForm.value))
     ElMessage.success('全局策略已保存')
     await loadPolicy()
   } catch (err) {
@@ -446,7 +435,7 @@ async function saveNode() {
   if (!selectedNodeId.value) return
   savingNode.value = true
   try {
-    await updateNodeAgentConfigPolicy(selectedNodeId.value, normalizePolicy(nodeForm.value))
+    await updateNodeAgentConfigPolicy(selectedNodeId.value, normalizeRuntimePolicy(nodeForm.value))
     ElMessage.success('节点覆盖策略已保存')
     await loadNodePolicy()
   } catch (err) {
@@ -457,31 +446,6 @@ async function saveNode() {
 }
 
 // ── Helpers ──
-
-function policyFromConfig(config: NodeStatus['desired_runtime_config']): AgentRuntimeConfigPatch {
-  return {
-    heartbeat_interval_secs: config.heartbeat_interval_secs,
-    task_poll_interval_secs: config.task_poll_interval_secs,
-    config_refresh_interval_secs: config.config_refresh_interval_secs,
-    metrics_sample_interval_secs: config.metrics_sample_interval_secs,
-    command_timeout_secs: config.command_timeout_secs,
-    environment_check_timeout_secs: config.environment_check_timeout_secs,
-    allowed_model_dirs: config.allowed_model_dirs,
-    collector_timeout_secs: config.collector_timeout_secs,
-    collector_max_output_bytes: config.collector_max_output_bytes,
-    logging: { ...config.logging },
-    gpu_collectors: { ...config.gpu_collectors }
-  }
-}
-
-function normalizePolicy(policy: AgentRuntimeConfigPatch) {
-  return Object.fromEntries(
-    Object.entries(policy).filter(([, value]) => {
-      if (Array.isArray(value)) return value.length > 0
-      return value !== null && value !== ''
-    })
-  )
-}
 
 function syncLabel(status: string) {
   if (status === 'synced') return '已同步'

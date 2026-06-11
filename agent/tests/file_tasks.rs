@@ -261,6 +261,14 @@ async fn configured_agent_log_file_does_not_create_default_log_file() {
     assert!(log_dir.join("agent-debug.log").exists());
     assert!(!log_dir.join("lightai-agent.log").exists());
 
+    let content = lightai_agent::tasks::read_agent_service_log(
+        &policy,
+        &serde_json::json!({"log_type": "agent_service", "max_bytes": 4096}),
+    )
+    .await
+    .unwrap();
+    assert!(content.contains("registered and exiting"));
+
     let _ = fs::remove_file(log_dir.join("agent-debug.log"));
     let _ = fs::remove_dir(log_dir);
 }

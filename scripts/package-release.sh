@@ -106,9 +106,9 @@ ARG_SKIP_BUILD="false"
 # backwards compatibility.
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --version) ARG_VERSION="$2"; shift 2 ;;
-        --bump)    ARG_BUMP="$2"; shift 2 ;;
-        --suffix)  ARG_SUFFIX="$2"; shift 2 ;;
+        --version) ARG_VERSION="${2:-}"; shift 2 ;;
+        --bump)    ARG_BUMP="${2:-}"; shift 2 ;;
+        --suffix)  ARG_SUFFIX="${2:-}"; shift 2 ;;
         --dry-run) ARG_DRY_RUN="true"; shift ;;
         --write-version) ARG_WRITE_VERSION="true"; shift ;;
         --force)   ARG_FORCE="true"; shift ;;
@@ -131,6 +131,14 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Validate required option values (guarded against set -u via ${2:-} above).
+if [ -n "${ARG_VERSION}" ] && ! is_valid_semver "${ARG_VERSION}"; then
+    echo "ERROR: --version requires a valid semver (e.g. v1.0.0), got '${ARG_VERSION}'" >&2; exit 1
+fi
+if [ -n "${ARG_BUMP}" ] && [[ ! "${ARG_BUMP}" =~ ^(major|minor|patch)$ ]]; then
+    echo "ERROR: --bump requires major, minor, or patch, got '${ARG_BUMP}'" >&2; exit 1
+fi
 
 # Derive VERSION.
 VERSION_FILE="${PROJECT_ROOT}/VERSION"
@@ -160,10 +168,11 @@ RELEASE_NAME="lightai-platform-${VERSION}-linux-x86_64-${SUFFIX}"
 RELEASE_DIR="release/${RELEASE_NAME}"
 MANIFEST_ARCHIVE_DIR="release-manifests/${VERSION}"
 
-# Check for existing release.
-if [ -d "${RELEASE_DIR}" ] || [ -f "release/${RELEASE_NAME}.tar.gz" ]; then
+# Check for existing release (only the completed tar.gz matters;
+# a bare directory without the tarball is a leftover from a failed build).
+if [ -f "release/${RELEASE_NAME}.tar.gz" ]; then
     if [ "${ARG_FORCE}" != "true" ]; then
-        echo "ERROR: release ${VERSION} already exists. Use --force to overwrite." >&2
+        echo "ERROR: release ${VERSION}.tar.gz already exists. Use --force to overwrite." >&2
         exit 1
     fi
     echo "  overwriting existing release ${VERSION} (--force)"
@@ -253,9 +262,30 @@ if [ ! -f "$CONFIG_FILE" ]; then
     echo "Copy config/server.example.toml to lightai-server.toml and edit it first."
     exit 1
 fi
+read_logging_value() {
+    local key="$1" default_value="$2"
+    awk -v key="$key" -v default_value="$default_value" '
+        /^\[logging\][[:space:]]*$/ { in_logging=1; next }
+        /^\[/ { in_logging=0 }
+        in_logging && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            value=$0
+            sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]*#.*/, "", value)
+            gsub(/^"|"$/, "", value)
+            print value
+            found=1
+            exit
+        }
+        END { if (!found) print default_value }
+    ' "$CONFIG_FILE"
+}
+LOG_DIR=$(read_logging_value dir logs)
+LOG_FILE=$(read_logging_value file lightai-server.log)
 nohup bin/lightai-server --config "$CONFIG_FILE" > logs/server-stdout.log 2> logs/server-stderr.log &
 echo $! > run/lightai-server.pid
 echo "Server started (pid $!)"
+echo "Main log: ${LOG_DIR%/}/$LOG_FILE"
+echo "Stdout/stderr fallback: logs/server-stdout.log, logs/server-stderr.log"
 SCRIPT
 
 cat > "${RELEASE_DIR}/scripts/start-agent.sh" << 'SCRIPT'
@@ -277,9 +307,30 @@ if [ ! -f "$CONFIG_FILE" ]; then
     echo "Copy config/agent.example.toml to lightai-agent.toml and edit it first."
     exit 1
 fi
+read_logging_value() {
+    local key="$1" default_value="$2"
+    awk -v key="$key" -v default_value="$default_value" '
+        /^\[logging\][[:space:]]*$/ { in_logging=1; next }
+        /^\[/ { in_logging=0 }
+        in_logging && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+            value=$0
+            sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]*#.*/, "", value)
+            gsub(/^"|"$/, "", value)
+            print value
+            found=1
+            exit
+        }
+        END { if (!found) print default_value }
+    ' "$CONFIG_FILE"
+}
+LOG_DIR=$(read_logging_value dir logs)
+LOG_FILE=$(read_logging_value file lightai-agent.log)
 nohup bin/lightai-agent --config "$CONFIG_FILE" > logs/agent-stdout.log 2> logs/agent-stderr.log &
 echo $! > run/lightai-agent.pid
 echo "Agent started (pid $!)"
+echo "Main log: ${LOG_DIR%/}/$LOG_FILE"
+echo "Stdout/stderr fallback: logs/agent-stdout.log, logs/agent-stderr.log"
 SCRIPT
 
 cat > "${RELEASE_DIR}/scripts/stop.sh" << 'SCRIPT'
@@ -443,6 +494,14 @@ jq -n -c \
         base_release: $base,
         applied_updates: []
     }' > "${RELEASE_DIR}/.release-state.json"
+
+# .release-state (text file, no jq needed for apply-patch.sh)
+cat > "${RELEASE_DIR}/.release-state" << STATEEOF
+current_version=${VERSION}
+base_release=${VERSION}
+installed_from=full
+installed_at=${BUILD_TIME}
+STATEEOF
 
 # Archive manifest.
 mkdir -p "${MANIFEST_ARCHIVE_DIR}"

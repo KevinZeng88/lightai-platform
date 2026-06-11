@@ -1,4 +1,5 @@
 import type {
+  DockerImageListResponse,
   AgentRuntimeConfigPoliciesResponse,
   AgentRuntimeConfigPatch,
   AgentRuntimeConfigView,
@@ -297,6 +298,10 @@ export async function fetchRuntimeEnvironments(): Promise<RuntimeEnvironment[]> 
     'GET'
   )
   return payload.runtime_environments
+}
+
+export async function fetchNodeDockerImages(nodeId: string): Promise<DockerImageListResponse> {
+  return sendJson(`/api/nodes/${nodeId}/docker/images`, 'GET')
 }
 
 export async function createRuntimeEnvironment(

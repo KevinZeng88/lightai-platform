@@ -1,22 +1,24 @@
 use std::collections::HashSet;
 
+use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::auth;
 use crate::models::{
     AgentRuntimeConfig, AgentRuntimeConfigPatch, AgentRuntimeConfigPoliciesResponse,
-    AgentRuntimeConfigView, AuditEventView, AuditListResponse, AuditQuery, AuthUser,
-    CollectorRegistryEntry, EffectiveRuntimeConfig, GpuMetricSample, GpuMetricSamplesResponse,
-    GpuMetrics, GpuView, HeartbeatRequest, NodeListResponse, NodeMetricSample,
-    NodeMetricSamplesResponse, NodeMetrics, NodeView, RegisterCollectorRequest, RegisterRequest,
-    RegisterResponse, UserCreateRequest, UserGroupCreateRequest, UserGroupMembersRequest,
-    UserGroupUpdateRequest, UserGroupView, UserUpdateRequest,
+    AgentRuntimeConfigUpdate, AgentRuntimeConfigView, AuditEventView, AuditListResponse,
+    AuditQuery, AuthUser, CollectorRegistryEntry, EffectiveRuntimeConfig, GpuMetricSample,
+    GpuMetricSamplesResponse, GpuMetrics, GpuView, HeartbeatRequest, NodeListResponse,
+    NodeMetricSample, NodeMetricSamplesResponse, NodeMetrics, NodeView, RegisterCollectorRequest,
+    RegisterRequest, RegisterResponse, RuntimeConfigMetadata, UserCreateRequest,
+    UserGroupCreateRequest, UserGroupMembersRequest, UserGroupUpdateRequest, UserGroupView,
+    UserUpdateRequest,
 };
 use crate::platform_log;
 use crate::platform_log::LogPolicy;
 
-const HEARTBEAT_INTERVAL_SECS: u64 = 15;
+const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 pub const ONLINE_THRESHOLD_SECS: i64 = 60;
 const AGENT_CONFIG_VERSION: i64 = 1;
 const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
@@ -882,15 +884,19 @@ pub async fn list_audit_events(
 }
 
 pub async fn server_log_policy(pool: &SqlitePool) -> anyhow::Result<LogPolicy> {
+    let configured = crate::platform_log::global();
     let value: Option<String> = sqlx::query_scalar(
         "SELECT value_json FROM platform_settings WHERE key = 'server_log_policy'",
     )
     .fetch_optional(pool)
     .await?;
-    Ok(value
+    let mut policy = value
         .as_deref()
         .and_then(|json| serde_json::from_str::<LogPolicy>(json).ok())
-        .unwrap_or_else(crate::platform_log::global))
+        .unwrap_or_else(|| configured.clone());
+    policy.log_dir = configured.log_dir;
+    policy.log_file = configured.log_file;
+    Ok(policy)
 }
 
 pub async fn update_server_log_policy(
@@ -1034,7 +1040,7 @@ async fn try_register(
     Ok(RegisterResponse {
         node_id: node_id.clone(),
         agent_token: token.to_string(),
-        desired_runtime_config: desired_runtime_config(pool, &node_id).await?,
+        runtime_config: runtime_config_metadata(pool, &node_id).await?,
     })
 }
 
@@ -1172,17 +1178,38 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
     .execute(&mut *tx)
     .await?;
 
-    for gpu in request.gpus {
-        upsert_gpu_status(&mut tx, &request.node_id, request.sampled_at, &gpu).await?;
-        insert_gpu_sample(&mut tx, &request.node_id, request.sampled_at, &gpu).await?;
+    for gpu in &request.gpus {
+        upsert_gpu_status(&mut tx, &request.node_id, request.sampled_at, gpu).await?;
+        insert_gpu_sample(&mut tx, &request.node_id, request.sampled_at, gpu).await?;
     }
 
     // ── Device disappearance detection ──
-    // Only run when collectors succeeded (no errors). If any collector failed,
-    // we conservatively skip disappearance marking — a failed collector means
-    // we can't distinguish "device gone" from "collector broken".
-    if request.collector_errors.is_empty() {
+    // Only run when collectors succeeded (no errors) AND heartbeat actually reported
+    // GPU devices.  An empty GPU list with no errors means the collector ran
+    // successfully but found nothing (e.g. not_available on this host).  In that
+    // case we must NOT mark previously-seen GPUs as missing — a single empty
+    // sample is not evidence of device removal.
+    //
+    // Future: continuous N successful-but-empty cycles may justify marking
+    // devices missing, but that requires a persistent counter.
+    if request.collector_errors.is_empty() && !request.gpus.is_empty() {
         mark_missing_gpus(&mut tx, &request.node_id, request.sampled_at).await?;
+    }
+
+    if request.collector_errors.is_empty() && request.gpus.is_empty() {
+        let _ = platform_log::append(
+            &platform_log::global(),
+            crate::platform_log::SERVER_SERVICE_LOG_FILE,
+            "info",
+            &format!(
+                "skipped marking missing GPUs because heartbeat reported no GPU devices node_id={} collector_status={} sampled_at={} diagnostics={}",
+                request.node_id,
+                request.collector_status,
+                request.sampled_at,
+                request.collector_diagnostics.first().map(|s| s.as_str()).unwrap_or("none"),
+            ),
+        )
+        .await;
     }
 
     reconcile_managed_instances(&mut tx, &request.node_id, &managed_instances, now).await?;
@@ -1247,7 +1274,7 @@ async fn reconcile_managed_instances(
         if status == "failed" {
             let _ = platform_log::append(
                 &platform_log::global(),
-                "lightai-server.log",
+                crate::platform_log::SERVER_SERVICE_LOG_FILE,
                 "warn",
                 &format!(
                     "heartbeat reconcile: instance={instance_id} node={node_id} running→failed: {reason}",
@@ -1295,7 +1322,7 @@ async fn reconcile_managed_instances(
 
         let _ = platform_log::append(
             &platform_log::global(),
-            "lightai-server.log",
+            crate::platform_log::SERVER_SERVICE_LOG_FILE,
             "warn",
             &format!(
                 "heartbeat reconcile: instance={id} node={node_id} running→failed: Agent did not report managed process status",
@@ -1855,12 +1882,57 @@ pub async fn desired_runtime_config(
     ))
 }
 
+pub async fn desired_runtime_config_update(
+    pool: &SqlitePool,
+    node_id: &str,
+) -> anyhow::Result<AgentRuntimeConfigUpdate> {
+    let mut patch = read_policy(pool, "global", "").await?.unwrap_or_default();
+    let node_patch = read_policy(pool, "node", node_id)
+        .await?
+        .unwrap_or_default();
+    merge_runtime_patch(&mut patch, node_patch);
+    normalize_runtime_patch(&mut patch);
+    let global_version = policy_version(pool, "global", "")
+        .await?
+        .unwrap_or(AGENT_CONFIG_VERSION);
+    let node_version = policy_version(pool, "node", node_id).await?.unwrap_or(0);
+    let updated_at = policy_updated_at(pool, "global", "")
+        .await?
+        .into_iter()
+        .chain(policy_updated_at(pool, "node", node_id).await?)
+        .max();
+    Ok(AgentRuntimeConfigUpdate {
+        config_version: global_version.max(node_version).max(AGENT_CONFIG_VERSION),
+        patch,
+        last_config_updated_at: updated_at,
+    })
+}
+
+pub async fn runtime_config_metadata(
+    pool: &SqlitePool,
+    node_id: &str,
+) -> anyhow::Result<RuntimeConfigMetadata> {
+    let update = desired_runtime_config_update(pool, node_id).await?;
+    Ok(RuntimeConfigMetadata {
+        config_version: update.config_version,
+        config_updated_at: update.last_config_updated_at,
+        config_hash: runtime_config_hash(&update)?,
+    })
+}
+
+pub fn runtime_config_hash(update: &AgentRuntimeConfigUpdate) -> anyhow::Result<String> {
+    let bytes = serde_json::to_vec(update)?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 async fn save_agent_config_policy(
     pool: &SqlitePool,
     scope: &str,
     node_id: &str,
     policy: AgentRuntimeConfigPatch,
 ) -> anyhow::Result<()> {
+    let mut policy = policy;
+    normalize_runtime_patch(&mut policy);
     validate_policy(&policy)?;
     let now = now_unix_secs();
     let version = next_policy_version(pool).await?;
@@ -1882,6 +1954,22 @@ async fn save_agent_config_policy(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+fn normalize_runtime_patch(patch: &mut AgentRuntimeConfigPatch) {
+    if patch.logging.as_ref().is_some_and(|logging| {
+        logging.level.is_none()
+            && logging.max_size_mb.is_none()
+            && logging.retention_days.is_none()
+            && logging.max_files.is_none()
+    }) {
+        patch.logging = None;
+    }
+    if patch.gpu_collectors.as_ref().is_some_and(|gpu| {
+        gpu.mode.is_none() && gpu.enabled.is_none() && gpu.disabled.is_none() && gpu.env.is_none()
+    }) {
+        patch.gpu_collectors = None;
+    }
 }
 
 async fn agent_config_policy_view(
@@ -2149,13 +2237,14 @@ fn validate_policy(policy: &AgentRuntimeConfigPatch) -> anyhow::Result<()> {
         ),
         ("collector_timeout_secs", policy.collector_timeout_secs),
     ] {
-        let minimum = match name {
-            "heartbeat_interval_secs" => 2,
-            "config_refresh_interval_secs" => 5,
-            _ => 1,
+        let (minimum, maximum) = match name {
+            "heartbeat_interval_secs" => (2, 3600),
+            "config_refresh_interval_secs" => (5, 3600),
+            "environment_check_timeout_secs" => (3, 120),
+            _ => (1, 3600),
         };
-        if value.is_some_and(|value| value < minimum || value > 3600) {
-            anyhow::bail!("{name} must be between {minimum} and 3600");
+        if value.is_some_and(|value| value < minimum || value > maximum) {
+            anyhow::bail!("{name} must be between {minimum} and {maximum}");
         }
     }
     if policy
@@ -2219,7 +2308,7 @@ pub fn default_agent_config(updated_at: i64) -> AgentRuntimeConfig {
     AgentRuntimeConfig {
         config_version: AGENT_CONFIG_VERSION,
         heartbeat_interval_secs: HEARTBEAT_INTERVAL_SECS,
-        metrics_sample_interval_secs: HEARTBEAT_INTERVAL_SECS,
+        metrics_sample_interval_secs: 10,
         command_timeout_secs: 5,
         environment_check_timeout_secs: 5,
         last_config_updated_at: Some(updated_at),

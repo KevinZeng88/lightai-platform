@@ -5,16 +5,22 @@ use crate::repository;
 
 pub(super) const MODEL_FILE_VERIFY_TIMEOUT_SECS: u64 = 5;
 pub(super) const MODEL_FILE_CLEANUP_TIMEOUT_SECS: u64 = 10;
+/// Fallback default for runtime environment check timeout (seconds).
+/// The active timeout is read from the node's desired_runtime_config;
+/// this constant serves only as the documented default value.
+#[allow(dead_code)]
 pub(super) const RUNTIME_ENVIRONMENT_CHECK_TIMEOUT_SECS: u64 = 5;
 pub(super) const MODEL_INSTANCE_TASK_TIMEOUT_SECS: u64 = 30;
 pub(super) const LOG_READ_TIMEOUT_SECS: u64 = 5;
 pub(super) const INSTANCE_LOG_TIMEOUT_SECS: u64 = 5;
+pub(super) const DOCKER_IMAGE_LIST_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug)]
 pub enum DomainError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    Timeout(String),
     Internal(anyhow::Error),
 }
 

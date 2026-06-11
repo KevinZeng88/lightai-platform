@@ -3,14 +3,96 @@ use tokio::time::{sleep, Duration, Instant};
 use uuid::Uuid;
 
 use super::{
-    bool_to_int, ensure_node_online, int_to_bool, node_online, now_unix_secs, validate_backend,
-    validate_deploy_type, validate_json_field, validate_non_empty, validate_runtime_entrypoints,
-    DomainError, RUNTIME_ENVIRONMENT_CHECK_TIMEOUT_SECS,
+    bool_to_int, ensure_node_exists, ensure_node_online, int_to_bool, node_online, now_unix_secs,
+    validate_backend, validate_deploy_type, validate_json_field, validate_non_empty,
+    validate_runtime_entrypoints, DomainError,
 };
 use crate::agent_tasks;
+use crate::domain::DOCKER_IMAGE_LIST_TIMEOUT_SECS;
 use crate::models::{
-    RuntimeEnvironmentListResponse, RuntimeEnvironmentRequest, RuntimeEnvironmentView,
+    DockerImageListResponse, RuntimeEnvironmentListResponse, RuntimeEnvironmentRequest,
+    RuntimeEnvironmentView,
 };
+
+pub async fn list_docker_images(
+    pool: &SqlitePool,
+    node_id: &str,
+) -> Result<DockerImageListResponse, DomainError> {
+    ensure_node_exists(pool, node_id).await?;
+    ensure_node_online(pool, node_id).await?;
+    let task_id = Uuid::new_v4().to_string();
+    let now = now_unix_secs();
+    sqlx::query(
+        r#"
+        INSERT INTO agent_tasks (
+            id, node_id, kind, status, payload_json, attempt_count, created_at, updated_at
+        )
+        VALUES (?, ?, 'list_docker_images', 'queued', '{}', 0, ?, ?)
+        "#,
+    )
+    .bind(&task_id)
+    .bind(node_id)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    tracing::info!(
+        task_id = %task_id,
+        node_id,
+        kind = "list_docker_images",
+        timeout_secs = DOCKER_IMAGE_LIST_TIMEOUT_SECS,
+        "agent_task_created"
+    );
+    agent_tasks::notify_agent_tasks();
+
+    let deadline = Instant::now() + Duration::from_secs(DOCKER_IMAGE_LIST_TIMEOUT_SECS);
+    loop {
+        let row =
+            sqlx::query("SELECT status, result_json, error_message FROM agent_tasks WHERE id = ?")
+                .bind(&task_id)
+                .fetch_one(pool)
+                .await?;
+        let status: String = row.get("status");
+        match status.as_str() {
+            "succeeded" => {
+                let result_json: Option<String> = row.get("result_json");
+                return result_json
+                    .as_deref()
+                    .ok_or_else(|| {
+                        DomainError::Conflict("Agent returned no Docker image list".to_string())
+                    })
+                    .and_then(|value| {
+                        serde_json::from_str(value).map_err(|_| {
+                            DomainError::Conflict(
+                                "Agent returned an invalid Docker image list".to_string(),
+                            )
+                        })
+                    });
+            }
+            "failed" => {
+                let message: Option<String> = row.get("error_message");
+                return Err(DomainError::Conflict(message.unwrap_or_else(|| {
+                    "Unable to list Docker images on the selected node".to_string()
+                })));
+            }
+            "timed_out" => {
+                return Err(DomainError::Timeout(
+                    "Docker image discovery timed out; confirm Agent and Docker are available"
+                        .to_string(),
+                ));
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            agent_tasks::mark_task_timed_out(pool, &task_id).await?;
+            return Err(DomainError::Timeout(
+                "Docker image discovery timed out; confirm Agent and Docker are available"
+                    .to_string(),
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
 
 pub async fn create_runtime_environment(
     pool: &SqlitePool,
@@ -315,6 +397,13 @@ async fn check_runtime_environment_before_save(
 ) -> Result<CheckedRuntimeEnvironment, DomainError> {
     let task_id = Uuid::new_v4().to_string();
     let now = now_unix_secs();
+    let wait_started = std::time::Instant::now();
+
+    // Read timeout from node's desired runtime config; fall back to the hardcoded default.
+    let desired = crate::repository::desired_runtime_config(pool, node_id).await?;
+    let timeout_secs = desired.environment_check_timeout_secs;
+    let task_poll_interval_secs = desired.task_poll_interval_secs;
+
     let payload = serde_json::json!({
         "name": request.name,
         "backend": request.backend,
@@ -340,9 +429,19 @@ async fn check_runtime_environment_before_save(
     .bind(now)
     .execute(pool)
     .await?;
+
+    tracing::info!(
+        task_id = %task_id,
+        node_id = %node_id,
+        kind = "check_runtime_environment",
+        timeout_secs,
+        task_poll_interval_secs,
+        "agent_task_created"
+    );
+
     agent_tasks::notify_agent_tasks();
 
-    let deadline = Instant::now() + Duration::from_secs(RUNTIME_ENVIRONMENT_CHECK_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     loop {
         let row =
             sqlx::query("SELECT status, result_json, error_message FROM agent_tasks WHERE id = ?")
@@ -352,6 +451,7 @@ async fn check_runtime_environment_before_save(
         let status: String = row.get("status");
         match status.as_str() {
             "succeeded" => {
+                let elapsed_ms = wait_started.elapsed().as_millis();
                 let result = row
                     .get::<Option<String>, _>("result_json")
                     .as_deref()
@@ -361,6 +461,14 @@ async fn check_runtime_environment_before_save(
                     .get("check_status")
                     .and_then(|value| value.as_str())
                     .unwrap_or("available");
+                tracing::info!(
+                    task_id = %task_id,
+                    node_id = %node_id,
+                    status = "succeeded",
+                    elapsed_ms,
+                    timeout_secs,
+                    "runtime_check_wait_complete"
+                );
                 if !matches!(check_status, "available" | "version_unavailable") {
                     return Err(DomainError::BadRequest(runtime_check_message(&result)));
                 }
@@ -375,14 +483,31 @@ async fn check_runtime_environment_before_save(
                 });
             }
             "failed" => {
+                let elapsed_ms = wait_started.elapsed().as_millis();
                 let result = row
                     .get::<Option<String>, _>("result_json")
                     .as_deref()
                     .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
                     .unwrap_or_else(|| serde_json::json!({}));
+                tracing::info!(
+                    task_id = %task_id,
+                    node_id = %node_id,
+                    status = "failed",
+                    elapsed_ms,
+                    timeout_secs,
+                    "runtime_check_wait_complete"
+                );
                 return Err(DomainError::BadRequest(runtime_check_message(&result)));
             }
             "timed_out" => {
+                let elapsed_ms = wait_started.elapsed().as_millis();
+                tracing::warn!(
+                    task_id = %task_id,
+                    node_id = %node_id,
+                    elapsed_ms,
+                    timeout_secs,
+                    "runtime_check_wait_timeout"
+                );
                 return Err(DomainError::Conflict(
                     "Runtime check timed out; confirm Agent is online and retry".to_string(),
                 ));
@@ -390,7 +515,16 @@ async fn check_runtime_environment_before_save(
             _ => {}
         }
         if Instant::now() >= deadline {
+            let elapsed_ms = wait_started.elapsed().as_millis();
             agent_tasks::mark_task_timed_out(pool, &task_id).await?;
+            tracing::warn!(
+                task_id = %task_id,
+                node_id = %node_id,
+                elapsed_ms,
+                timeout_secs,
+                task_poll_interval_secs,
+                "agent_task_timed_out"
+            );
             return Err(DomainError::Conflict(
                 "Runtime check timed out; confirm Agent is online and retry".to_string(),
             ));

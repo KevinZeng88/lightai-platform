@@ -37,11 +37,12 @@ docker build -t "${IMAGE_TAG}" -f "${DOCKERFILE}" "${PROJECT_ROOT}"
 
 # ── 2. Compile + test + package inside container ──
 echo "[2/3] 在容器内编译、测试并调用 package-release.sh..."
-docker run --rm \
-    -v "${PROJECT_ROOT}:/build" \
-    -v "${CARGO_HOME:-${HOME}/.cargo}/registry:/usr/local/cargo/registry" \
-    "${IMAGE_TAG}" \
-    bash -c "
+
+# Build the inner script with a quoted heredoc (no host-shell expansion),
+# then pass the forwarding args as positional parameters via -- "$@".
+# This avoids quoting/expansion issues with ${FORWARD_ARGS[@]} inside
+# a double-quoted bash -c string.
+INNER_SCRIPT=$(cat <<'INNEREOF'
 set -euo pipefail
 echo '=== Build environment ==='
 gcc --version | head -1
@@ -68,8 +69,15 @@ cd web && npm ci && npm run build && cd ..
 
 echo ''
 echo '=== package ==='
-bash scripts/package-release.sh ${FORWARD_ARGS[@]}
-"
+bash scripts/package-release.sh "$@"
+INNEREOF
+)
+
+docker run --rm \
+    -v "${PROJECT_ROOT}:/build" \
+    -v "${CARGO_HOME:-${HOME}/.cargo}/registry:/usr/local/cargo/registry" \
+    "${IMAGE_TAG}" \
+    bash -c "${INNER_SCRIPT}" -- "${FORWARD_ARGS[@]}"
 
 # ── 3. Verify ──
 # Determine VERSION from the release directory (find the latest one).

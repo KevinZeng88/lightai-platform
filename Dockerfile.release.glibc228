@@ -8,7 +8,8 @@ FROM rockylinux:8
 
 # Install C/C++ build toolchain (for libsqlite3-sys bundled, ring, aws-lc-rs).
 RUN dnf install -y --setopt=install_weak_deps=0 \
-        gcc gcc-c++ make cmake curl ca-certificates && \
+        gcc gcc-c++ make cmake curl ca-certificates \
+        findutils jq && \
     dnf clean all
 
 # Install Rust (stable).

@@ -120,6 +120,7 @@ async fn cp_request(
 
 async fn register_node(app: axum::Router) -> Value {
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -145,6 +146,23 @@ async fn register_node(app: axum::Router) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+async fn fetch_runtime_config(app: axum::Router, node_id: &str, token: &str) -> Value {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/agent/runtime-config/{node_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[tokio::test]
 async fn register_returns_node_id_and_stores_only_token_hash() {
     let (pool, app) = test_app().await;
@@ -155,12 +173,8 @@ async fn register_returns_node_id_and_stores_only_token_hash() {
     assert!(!node_id.is_empty());
     assert!(token.len() >= 32);
     assert!(json.get("heartbeat_interval_secs").is_none());
-    assert_eq!(
-        json["desired_runtime_config"]["heartbeat_interval_secs"],
-        15
-    );
-    assert!(json["desired_runtime_config"]["logging"].is_object());
-    assert!(json["desired_runtime_config"]["gpu_collectors"].is_object());
+    assert_eq!(json["runtime_config"]["config_version"], 1);
+    assert!(json["runtime_config"]["config_hash"].as_str().is_some());
 
     let row = sqlx::query("SELECT token_hash, token_prefix FROM nodes WHERE id = ?")
         .bind(node_id)
@@ -175,11 +189,70 @@ async fn register_returns_node_id_and_stores_only_token_hash() {
 }
 
 #[tokio::test]
+async fn agent_runtime_update_only_contains_explicit_policy_fields() {
+    let (_pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, _) = cp_request(
+        app.clone(),
+        "PATCH",
+        "/api/config/agent/global",
+        Some(json!({
+            "heartbeat_interval_secs": 30,
+            "logging": {"level": "debug"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, node_view) =
+        cp_request(app, "GET", &format!("/api/nodes/{node_id}/config"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(node_view["policy"], json!({}));
+
+    let update = lightai_server::repository::desired_runtime_config_update(&_pool, node_id)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(update).unwrap();
+    assert_eq!(json["heartbeat_interval_secs"], 30);
+    assert_eq!(json["logging"], json!({"level": "debug"}));
+    assert!(json.get("task_poll_interval_secs").is_none());
+    assert!(json.get("gpu_collectors").is_none());
+}
+
+#[tokio::test]
+async fn explicit_empty_gpu_list_is_preserved_in_agent_runtime_update() {
+    let (pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, _) = cp_request(
+        app,
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({"gpu_collectors": {"enabled": []}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let update = lightai_server::repository::desired_runtime_config_update(&pool, node_id)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(update).unwrap();
+    assert_eq!(json["gpu_collectors"]["enabled"], json!([]));
+    assert!(json["gpu_collectors"].get("disabled").is_none());
+}
+
+#[tokio::test]
 async fn agent_config_policy_supports_global_defaults_and_node_override() {
     let (_pool, app) = test_app().await;
     let registered = register_node(app.clone()).await;
     let node_id = registered["node_id"].as_str().unwrap();
     let token = registered["agent_token"].as_str().unwrap();
+    let initial_version = registered["runtime_config"]["config_version"]
+        .as_i64()
+        .unwrap();
 
     let (status, _) = cp_request(
         app.clone(),
@@ -237,18 +310,25 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
+    let runtime_config = fetch_runtime_config(app.clone(), node_id, token).await;
     assert_eq!(
-        heartbeat_json["desired_runtime_config"]["heartbeat_interval_secs"],
+        runtime_config["desired_runtime_config"]["heartbeat_interval_secs"],
         20
     );
     assert_eq!(
-        heartbeat_json["desired_runtime_config"]["metrics_sample_interval_secs"],
+        runtime_config["desired_runtime_config"]["metrics_sample_interval_secs"],
         5
     );
     assert_eq!(
-        heartbeat_json["desired_runtime_config"]["allowed_model_dirs"][1],
+        runtime_config["desired_runtime_config"]["allowed_model_dirs"][1],
         "/mnt/models"
     );
+    assert_eq!(
+        heartbeat_json["config_version"],
+        runtime_config["config_version"]
+    );
+    assert_eq!(heartbeat_json["config_hash"], runtime_config["config_hash"]);
+    assert!(runtime_config["config_version"].as_i64().unwrap() > initial_version);
 
     let (_, nodes_json) = cp_request(app, "GET", "/api/nodes", None).await;
     let node = &nodes_json["nodes"][0];
@@ -319,6 +399,7 @@ async fn web_config_masks_env_values_but_agent_receives_saved_values() {
     assert!(stored.contains("/opt/maca/bin/mx-smi"));
 
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -345,10 +426,12 @@ async fn web_config_masks_env_values_but_agent_receives_saved_values() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
+    let runtime_config = fetch_runtime_config(app, node_id, token).await;
     assert_eq!(
-        heartbeat_json["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        runtime_config["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
         "/opt/maca/bin/mx-smi"
     );
+    assert_eq!(heartbeat_json["config_hash"], runtime_config["config_hash"]);
 }
 
 #[tokio::test]

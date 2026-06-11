@@ -19,6 +19,15 @@ pub struct Config {
     pub state_path: String,
     pub ca_cert_path: Option<String>,
     pub insecure_skip_tls_verify: bool,
+    pub heartbeat_interval_secs: u64,
+    pub task_poll_interval_secs: u64,
+    pub config_refresh_interval_secs: u64,
+    pub metrics_sample_interval_secs: u64,
+    pub command_timeout_secs: u64,
+    pub environment_check_timeout_secs: u64,
+    pub allowed_model_dirs: Vec<String>,
+    pub collector_timeout_secs: u64,
+    pub collector_max_output_bytes: usize,
     pub log_policy: crate::platform_log::LogPolicy,
     pub log_file: String,
     pub log_append: bool,
@@ -38,6 +47,15 @@ impl Default for Config {
             state_path: "data/agent-state.toml".to_string(),
             ca_cert_path: Some("./certs/ca.crt".to_string()),
             insecure_skip_tls_verify: false,
+            heartbeat_interval_secs: 5,
+            task_poll_interval_secs: 2,
+            config_refresh_interval_secs: 10,
+            metrics_sample_interval_secs: 10,
+            command_timeout_secs: 5,
+            environment_check_timeout_secs: 5,
+            allowed_model_dirs: Vec::new(),
+            collector_timeout_secs: 5,
+            collector_max_output_bytes: 1024 * 1024,
             log_policy: crate::platform_log::LogPolicy::default(),
             log_file: crate::platform_log::AGENT_SERVICE_LOG_FILE.to_string(),
             log_append: true,
@@ -114,6 +132,33 @@ impl Config {
             if let Some(value) = agent.state_path {
                 config.state_path = value;
             }
+            if let Some(value) = agent.heartbeat_interval_secs {
+                config.heartbeat_interval_secs = value;
+            }
+            if let Some(value) = agent.task_poll_interval_secs {
+                config.task_poll_interval_secs = value;
+            }
+            if let Some(value) = agent.config_refresh_interval_secs {
+                config.config_refresh_interval_secs = value;
+            }
+            if let Some(value) = agent.metrics_sample_interval_secs {
+                config.metrics_sample_interval_secs = value;
+            }
+            if let Some(value) = agent.command_timeout_secs {
+                config.command_timeout_secs = value;
+            }
+            if let Some(value) = agent.environment_check_timeout_secs {
+                config.environment_check_timeout_secs = value;
+            }
+            if let Some(value) = agent.allowed_model_dirs {
+                config.allowed_model_dirs = value;
+            }
+            if let Some(value) = agent.collector_timeout_secs {
+                config.collector_timeout_secs = value;
+            }
+            if let Some(value) = agent.collector_max_output_bytes {
+                config.collector_max_output_bytes = value;
+            }
         }
         if let Some(server) = file_config.server {
             if let Some(value) = server.url {
@@ -176,6 +221,8 @@ impl Config {
             config.collector_env = gc.env;
         }
 
+        validate_runtime_values(&config)?;
+
         Ok(config)
     }
 
@@ -205,6 +252,51 @@ struct AgentSection {
     server_url: Option<String>,
     node_name: Option<String>,
     state_path: Option<String>,
+    heartbeat_interval_secs: Option<u64>,
+    task_poll_interval_secs: Option<u64>,
+    config_refresh_interval_secs: Option<u64>,
+    metrics_sample_interval_secs: Option<u64>,
+    command_timeout_secs: Option<u64>,
+    environment_check_timeout_secs: Option<u64>,
+    allowed_model_dirs: Option<Vec<String>>,
+    collector_timeout_secs: Option<u64>,
+    collector_max_output_bytes: Option<usize>,
+}
+
+fn validate_runtime_values(config: &Config) -> anyhow::Result<()> {
+    for (name, value, min) in [
+        ("heartbeat_interval_secs", config.heartbeat_interval_secs, 2),
+        ("task_poll_interval_secs", config.task_poll_interval_secs, 1),
+        (
+            "config_refresh_interval_secs",
+            config.config_refresh_interval_secs,
+            5,
+        ),
+        (
+            "metrics_sample_interval_secs",
+            config.metrics_sample_interval_secs,
+            1,
+        ),
+    ] {
+        if !(min..=3600).contains(&value) {
+            anyhow::bail!("{name} must be between {min} and 3600");
+        }
+    }
+    if !(1..=86_400).contains(&config.command_timeout_secs) {
+        anyhow::bail!("command_timeout_secs must be between 1 and 86400");
+    }
+    if !(3..=120).contains(&config.environment_check_timeout_secs) {
+        anyhow::bail!("environment_check_timeout_secs must be between 3 and 120");
+    }
+    if !(1..=86_400).contains(&config.collector_timeout_secs) {
+        anyhow::bail!("collector_timeout_secs must be between 1 and 86400");
+    }
+    if config.collector_max_output_bytes == 0
+        || config.collector_max_output_bytes > 16 * 1024 * 1024
+    {
+        anyhow::bail!("collector_max_output_bytes must be between 1 and 16777216");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,6 +344,17 @@ listen_addr = "127.0.0.1:18081"
 
 # Agent state file path.
 state_path = "data/agent-state.toml"
+
+# Local runtime defaults. Server runtime policy only overrides fields it explicitly sends.
+heartbeat_interval_secs = 5
+task_poll_interval_secs = 2
+config_refresh_interval_secs = 10
+metrics_sample_interval_secs = 10
+command_timeout_secs = 5
+environment_check_timeout_secs = 5
+allowed_model_dirs = []
+collector_timeout_secs = 5
+collector_max_output_bytes = 1048576
 
 [server]
 # LightAI Server URL (HTTPS required for production).

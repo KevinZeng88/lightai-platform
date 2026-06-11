@@ -180,6 +180,22 @@ export interface RuntimeEnvironment {
   updated_at: number
 }
 
+export interface DockerImage {
+  repository: string
+  tag: string
+  image: string
+  image_id: string
+  short_id: string
+  size: string
+  created: string
+  created_since: string
+  dangling: boolean
+}
+
+export interface DockerImageListResponse {
+  images: DockerImage[]
+}
+
 export interface ModelDefinition {
   id: string
   name: string
@@ -279,6 +295,7 @@ export interface LogResponse {
 
 export interface LogPolicy {
   log_dir: string
+  log_file: string
   log_level: string
   log_max_file_bytes: number
   log_retention_files: number

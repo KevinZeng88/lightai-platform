@@ -694,7 +694,7 @@ async fn agent_log_read_payload_targets_agent_service_log() {
         let task = poll_agent_task(app.clone(), node_id, token).await;
         assert_eq!(task["task"]["kind"], "read_agent_log");
         assert_eq!(task["task"]["payload"]["log_type"], "agent_service");
-        assert_eq!(task["task"]["payload"]["file_name"], "lightai-agent.log");
+        assert!(task["task"]["payload"].get("file_name").is_none());
         assert_eq!(task["task"]["payload"]["max_bytes"], 4096);
         let task_id = task["task"]["id"].as_str().unwrap();
         let response = app

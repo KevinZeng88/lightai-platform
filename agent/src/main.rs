@@ -5,7 +5,8 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use lightai_agent::{
-    collector, config::Config, heartbeat, managed_process, platform_log, routes, tasks,
+    client::ServerClient, collector, config::Config, heartbeat, managed_process, platform_log,
+    routes, tasks,
 };
 use tokio::sync::RwLock;
 use tracing_subscriber::prelude::*;
@@ -121,23 +122,59 @@ async fn main() -> anyhow::Result<()> {
     // ── Normal Agent startup ──
 
     let (config, source) = Config::load_with_priority(cli_config_path.as_deref())?;
+    let default_log_policy = config.log_policy.clone();
+    platform_log::set_global(default_log_policy.clone());
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.log_policy.log_level));
     let (filter_layer, filter_handle) = tracing_subscriber::reload::Layer::new(env_filter);
     tracing_subscriber::registry()
         .with(filter_layer)
         .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(platform_log::main_log_writer(default_log_policy.clone())),
+        )
         .init();
     platform_log::set_filter_handle(filter_handle);
-    let default_log_policy = config.log_policy.clone();
-    platform_log::set_global(default_log_policy.clone());
+    let previous_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, "agent_panic");
+        previous_panic_hook(info);
+    }));
+
+    match ServerClient::inspect_tls_config(
+        config.ca_cert_path.as_deref(),
+        config.insecure_skip_tls_verify,
+    ) {
+        Ok(diagnostics) => tracing::info!(
+            tls_backend = "rustls",
+            insecure_skip_tls_verify = config.insecure_skip_tls_verify,
+            resolved_ca_cert_path = %diagnostics
+                .resolved_ca_cert_path
+                .as_deref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<not-used>".to_string()),
+            ca_cert_sha256 = %diagnostics
+                .ca_cert_sha256
+                .as_deref()
+                .unwrap_or("<not-used>"),
+            "agent_tls_client_config"
+        ),
+        Err(error) => tracing::warn!(
+            tls_backend = "rustls",
+            insecure_skip_tls_verify = config.insecure_skip_tls_verify,
+            error = %format!("{error:#}"),
+            "agent_tls_client_config_invalid"
+        ),
+    }
 
     platform_log::append(
         &default_log_policy,
-        "lightai-agent.log",
+        platform_log::AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
-            "agent_start service=agent version={} config_source={} working_dir={} listen_addr={} server_url={} log_level={} log_path={}/{} append={} max_size_mb={} retention_days={} max_files={} collector_root={:?} gpu_collector_mode={} gpu_collector_enabled={:?} gpu_collector_disabled={:?} gpu_collector_env_keys={:?}",
+            "agent_start service=agent version={} config_source={} working_dir={} listen_addr={} server_url={} log_level={} log_path={}/{} stdout_fallback_path=logs/agent-stdout.log stderr_fallback_path=logs/agent-stderr.log append={} max_size_mb={} retention_days={} max_files={} collector_root={:?} gpu_collector_mode={} gpu_collector_enabled={:?} gpu_collector_disabled={:?} gpu_collector_env_keys={:?}",
             env!("CARGO_PKG_VERSION"),
             Config::source_label(source),
             std::env::current_dir()?.display(),
@@ -192,7 +229,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     let _ = lightai_agent::platform_log::append(
         &default_log_policy,
-        "lightai-agent.log",
+        platform_log::AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
             "Agent exiting without terminating managed instances. managed store retained {record_count} record(s).",
@@ -348,7 +385,7 @@ async fn log_gpu_collector_diagnostics(
     if config.collector_root.is_none() {
         lightai_agent::platform_log::append(
             log_policy,
-            "lightai-agent.log",
+            platform_log::AGENT_SERVICE_LOG_FILE,
             "warn",
             "GPU collector: [gpu_collectors].root is not configured; no GPU scripts will execute. \
              Configure collector_root and register via the Web collector registry page.",
@@ -360,7 +397,7 @@ async fn log_gpu_collector_diagnostics(
     let root = config.collector_root.as_deref().unwrap_or("");
     lightai_agent::platform_log::append(
         log_policy,
-        "lightai-agent.log",
+        platform_log::AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
             "GPU collector: root={root}, mode={}, enabled={:?}, disabled={:?}",
@@ -374,7 +411,7 @@ async fn log_gpu_collector_diagnostics(
     if dirs.is_empty() {
         lightai_agent::platform_log::append(
             log_policy,
-            "lightai-agent.log",
+            platform_log::AGENT_SERVICE_LOG_FILE,
             "warn",
             &format!(
                 "GPU collector: no valid collector directories found under root={root}.\
@@ -388,7 +425,7 @@ async fn log_gpu_collector_diagnostics(
     for dir in &dirs {
         lightai_agent::platform_log::append(
             log_policy,
-            "lightai-agent.log",
+            platform_log::AGENT_SERVICE_LOG_FILE,
             "info",
             &format!(
                 "GPU collector found: id={}, vendor={}, name={}, version={}, \
@@ -406,7 +443,7 @@ async fn log_gpu_collector_diagnostics(
 
     lightai_agent::platform_log::append(
         log_policy,
-        "lightai-agent.log",
+        platform_log::AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
             "GPU collector: found {} collector dir(s) (mode={}）。\

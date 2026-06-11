@@ -30,7 +30,7 @@ pub use model_trash::{
 };
 pub use runtimes::{
     check_runtime_environment, create_runtime_environment, delete_runtime_environment,
-    list_runtime_environments, runtime_environment, update_runtime_environment,
+    list_docker_images, list_runtime_environments, runtime_environment, update_runtime_environment,
 };
 pub use support::DomainError;
 
@@ -40,7 +40,7 @@ use support::{
     bool_to_int, ensure_model_exists, ensure_node_exists, ensure_node_online, int_to_bool,
     map_sqlx_conflict, node_online, now_unix_secs, validate_backend, validate_deploy_type,
     validate_json_field, validate_model_type, validate_non_empty, validate_one_of, validate_path,
-    validate_runtime_entrypoints, INSTANCE_LOG_TIMEOUT_SECS, LOG_READ_TIMEOUT_SECS,
-    MODEL_FILE_CLEANUP_TIMEOUT_SECS, MODEL_FILE_VERIFY_TIMEOUT_SECS,
+    validate_runtime_entrypoints, DOCKER_IMAGE_LIST_TIMEOUT_SECS, INSTANCE_LOG_TIMEOUT_SECS,
+    LOG_READ_TIMEOUT_SECS, MODEL_FILE_CLEANUP_TIMEOUT_SECS, MODEL_FILE_VERIFY_TIMEOUT_SECS,
     MODEL_INSTANCE_TASK_TIMEOUT_SECS,
 };

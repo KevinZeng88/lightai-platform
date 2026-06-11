@@ -6,6 +6,7 @@ use tokio::time::{sleep, Duration};
 
 mod cleanup;
 pub(crate) mod docker_backend;
+mod docker_images;
 mod logs;
 pub(crate) mod ollama;
 mod probe;
@@ -21,7 +22,7 @@ use crate::config::Config;
 use crate::gateway_supervisor::{self, GatewayProcessSpec};
 use crate::heartbeat::RuntimeConfig;
 use crate::managed_process;
-use crate::models::{AgentRuntimeConfig, AgentTaskPollRequest, AgentTaskResultRequest};
+use crate::models::{AgentTaskPollRequest, AgentTaskResultRequest};
 use crate::platform_log::{self, LogPolicy, AGENT_SERVICE_LOG_FILE};
 use crate::state::{self, AgentState};
 pub use cleanup::cleanup_model_file;
@@ -82,7 +83,9 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
             Ok(Some(agent_state)) => {
                 let allowed_model_dirs = runtime_config.read().await.allowed_model_dirs.clone();
                 let snapshot = runtime_config.read().await.clone();
-                let current_config_version = snapshot.config_version;
+                let current_config_version = snapshot
+                    .last_applied_config_version
+                    .unwrap_or(snapshot.config_version);
                 let log_policy = snapshot.log_policy;
                 let managed_store_path =
                     managed_process::store_path_from_state_path(&config.state_path);
@@ -102,18 +105,7 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                 })
                 .await
                 {
-                    Ok(next_config) => {
-                        if let Some(next_config) = next_config {
-                            if let Err(error) = runtime_config
-                                .write()
-                                .await
-                                .apply_server_config(Some(next_config))
-                            {
-                                tracing::warn!(error = %error, "task_poll_runtime_config_apply_failed");
-                            }
-                        }
-                        runtime_config.read().await.task_poll_interval_secs
-                    }
+                    Ok(()) => runtime_config.read().await.task_poll_interval_secs,
                     Err(error) => {
                         if is_task_poll_unauthorized(&error) {
                             tracing::warn!(
@@ -140,13 +132,6 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                                     {
                                         tracing::warn!(error = %e, "re_register_save_state_failed");
                                     }
-                                    if let Err(e) = runtime_config
-                                        .write()
-                                        .await
-                                        .apply_server_config(Some(registered.runtime_config))
-                                    {
-                                        tracing::warn!(error = %e, "re_register_apply_config_failed");
-                                    }
                                     tracing::info!(
                                         node_id = %registered.state.node_id,
                                         "re_register_success"
@@ -160,18 +145,18 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                                     .await;
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "re_register_failed");
+                                    tracing::warn!(error = %format!("{e:#}"), "re_register_failed");
                                     let _ = platform_log::append(
                                         &runtime_config.read().await.log_policy,
                                         AGENT_SERVICE_LOG_FILE,
                                         "error",
-                                        &format!("Re-register failed after task poll 401: {e}"),
+                                        &format!("Re-register failed after task poll 401: {e:#}"),
                                     )
                                     .await;
                                 }
                             }
                         } else {
-                            tracing::warn!(%error, "agent task long poll failed");
+                            tracing::warn!(error = %format!("{error:#}"), "agent task long poll failed");
                         }
                         5
                     }
@@ -179,7 +164,7 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
             }
             Ok(None) => 1,
             Err(error) => {
-                tracing::warn!(%error, "agent state load failed before task poll");
+                tracing::warn!(error = %format!("{error:#}"), "agent state load failed before task poll");
                 5
             }
         };
@@ -190,10 +175,7 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
 }
 
 fn is_task_poll_unauthorized(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<reqwest::Error>()
-        .and_then(reqwest::Error::status)
-        .is_some_and(|status| status == reqwest::StatusCode::UNAUTHORIZED)
+    crate::client::error_has_status(error, reqwest::StatusCode::UNAUTHORIZED)
 }
 
 pub struct RunOnceContext<'a> {
@@ -207,7 +189,7 @@ pub struct RunOnceContext<'a> {
     pub log_policy: &'a LogPolicy,
 }
 
-pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<AgentRuntimeConfig>> {
+pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<()> {
     let poll_started = std::time::Instant::now();
     let RunOnceContext {
         client,
@@ -237,9 +219,8 @@ pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<Agen
         duration_ms = poll_duration_ms,
         "task_poll_success"
     );
-    let next_config = response.desired_runtime_config;
     let Some(task) = response.task else {
-        return Ok(next_config);
+        return Ok(());
     };
 
     let _ = platform_log::append(
@@ -319,6 +300,22 @@ pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<Agen
             };
             (status.to_string(), serde_json::to_value(result)?)
         }
+        "list_docker_images" => match docker_images::list_docker_images(&state.node_id).await {
+            Ok(images) => (
+                "succeeded".to_string(),
+                serde_json::json!({ "images": images }),
+            ),
+            Err(error) => (
+                "failed".to_string(),
+                serde_json::json!({
+                    "images": [],
+                    "message": crate::platform_log::sanitize_summary(
+                        &format!("{error:#}"),
+                        1000,
+                    )
+                }),
+            ),
+        },
         "start_model_instance" => {
             let result = start_model_instance_with_store(&task.payload, managed_store_path).await;
             let status = if result.instance_status == "running" {
@@ -521,6 +518,14 @@ pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<Agen
             }),
         ),
     };
+    if status == "failed" {
+        tracing::error!(
+            task_id = %task_id,
+            task_type = %task_type,
+            error_summary = %platform_log::sanitize_summary(&result.to_string(), 1000),
+            "task_execution_failed"
+        );
+    }
     client
         .report_task_result(
             token,
@@ -539,7 +544,7 @@ pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<Agen
         duration_ms = task_started.elapsed().as_millis(),
         "task_completed"
     );
-    Ok(next_config)
+    Ok(())
 }
 
 fn gateway_spec_from_payload(

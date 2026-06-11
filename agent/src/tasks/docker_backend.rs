@@ -539,12 +539,18 @@ pub(crate) async fn start_docker_container(
             .take(300)
             .collect::<String>();
         let stderr_summary: String = stderr_text.chars().take(4096).collect();
+        let exit_status = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_string());
         let _ = platform_log::append(
             &platform_log::global(),
             AGENT_SERVICE_LOG_FILE,
             "error",
             &format!(
-                "Docker run failed instance_id={instance_id} container_name={container_name} detail={detail} command_summary={command_summary}"
+                "Docker run failed instance_id={instance_id} container_name={container_name} command_summary={command_summary} exit_status={exit_status} stderr_summary={}",
+                platform_log::sanitize_summary(&stderr_summary, 1000)
             ),
         )
         .await;

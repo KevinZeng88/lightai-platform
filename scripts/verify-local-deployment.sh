@@ -79,6 +79,30 @@ HELP
     exit 0
 }
 
+toml_logging_path() {
+    local config_file="$1" root_dir="$2" default_file="$3"
+    local values log_dir log_file
+    values=$(awk -v default_file="$default_file" '
+        /^\[logging\][[:space:]]*$/ { in_logging=1; next }
+        /^\[/ { in_logging=0 }
+        in_logging && /^[[:space:]]*dir[[:space:]]*=/ {
+            value=$0; sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]*#.*/, "", value); gsub(/^"|"$/, "", value); dir=value
+        }
+        in_logging && /^[[:space:]]*file[[:space:]]*=/ {
+            value=$0; sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]*#.*/, "", value); gsub(/^"|"$/, "", value); file=value
+        }
+        END { print (dir ? dir : "logs") "\t" (file ? file : default_file) }
+    ' "$config_file")
+    IFS=$'\t' read -r log_dir log_file <<< "$values"
+    if [[ "$log_dir" = /* ]]; then
+        printf '%s/%s\n' "${log_dir%/}" "$log_file"
+    else
+        printf '%s/%s/%s\n' "${root_dir%/}" "${log_dir#./}" "$log_file"
+    fi
+}
+
 # ── Parse args ──
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -211,6 +235,8 @@ fi
 nohup bin/lightai-server --config lightai-server.toml > logs/server-stdout.log 2> logs/server-stderr.log &
 echo $! > run/lightai-server.pid
 echo "Server started (pid $!)"
+echo "Main log: $(awk -F ' *= *' '/^\[logging\]/{found=1;next} found && /^\[/{exit} found && /^dir *=/{gsub(/\"/,\"\",$2); dir=$2} found && /^file *=/{gsub(/\"/,\"\",$2); file=$2} END{print (dir?dir:\"logs\") \"/\" (file?file:\"lightai-server.log\")}' lightai-server.toml)"
+echo "Stdout/stderr fallback: logs/server-stdout.log, logs/server-stderr.log"
 SCRIPT
 
     cat > "${SERVER_DIR}/scripts/stop-server.sh" << 'SCRIPT'
@@ -251,6 +277,8 @@ fi
 nohup bin/lightai-agent --config lightai-agent.toml > logs/agent-stdout.log 2> logs/agent-stderr.log &
 echo $! > run/lightai-agent.pid
 echo "Agent started (pid $!)"
+echo "Main log: $(awk -F ' *= *' '/^\[logging\]/{found=1;next} found && /^\[/{exit} found && /^dir *=/{gsub(/\"/,\"\",$2); dir=$2} found && /^file *=/{gsub(/\"/,\"\",$2); file=$2} END{print (dir?dir:\"logs\") \"/\" (file?file:\"lightai-agent.log\")}' lightai-agent.toml)"
+echo "Stdout/stderr fallback: logs/agent-stdout.log, logs/agent-stderr.log"
 SCRIPT
 
     cat > "${AGENT_DIR}/scripts/stop-agent.sh" << 'SCRIPT'
@@ -577,7 +605,8 @@ if ! $NO_RESTART; then
     echo ""
     echo "=== Agent verification ==="
 
-    AGENT_LOG1="${AGENT_DIR}/logs/lightai-agent.log"
+    AGENT_LOG1=$(toml_logging_path "$AGENT_CFG" "$AGENT_DIR" "lightai-agent.log")
+    SERVER_LOG=$(toml_logging_path "$SERVER_CFG" "$SERVER_DIR" "lightai-server.log")
     AGENT_REGISTERED=false
 
     AGENT_CONNECT_EVIDENCE="Agent registered successfully\|registered successfully\|config_version=\|config updated\|GPU collector registry fetch\|GPU probe:"
@@ -626,10 +655,10 @@ if ! $NO_RESTART; then
         fi
         echo "  Agent log dir:"
         ls -la "${AGENT_DIR}/logs/" 2>/dev/null || echo "  (no logs dir)"
-        echo "  --- lightai-agent.log (last 50 lines) ---"
+        echo "  --- Agent main log: $AGENT_LOG1 (last 50 lines) ---"
         tail -50 "$AGENT_LOG1" 2>/dev/null || echo "  (not found)"
-        echo "  --- lightai-server.log (last 20 lines) ---"
-        tail -20 "${SERVER_DIR}/logs/lightai-server.log" 2>/dev/null || echo "  (not found)"
+        echo "  --- Server main log: $SERVER_LOG (last 20 lines) ---"
+        tail -20 "$SERVER_LOG" 2>/dev/null || echo "  (not found)"
         FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 
@@ -668,7 +697,6 @@ if ! $NO_RESTART; then
     # ── Server log check ──
     echo ""
     echo "  -- Server log check --"
-    SERVER_LOG="${SERVER_DIR}/logs/lightai-server.log"
     if [ -f "$SERVER_LOG" ] && [ -s "$SERVER_LOG" ]; then
         echo "  PASS  Server log non-empty ($(wc -c < "$SERVER_LOG") bytes)"
     else

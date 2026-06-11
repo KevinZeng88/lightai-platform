@@ -15,14 +15,84 @@ pub struct RegisterRequest {
 pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
-    pub desired_runtime_config: AgentRuntimeConfig,
+    pub runtime_config: RuntimeConfigMetadata,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct HeartbeatResponse {
-    pub desired_runtime_config: Option<AgentRuntimeConfig>,
+    pub config_version: Option<i64>,
+    pub config_updated_at: Option<i64>,
+    pub config_hash: Option<String>,
     #[serde(default)]
     pub collector_registry: Vec<crate::collector::registry::RegistryEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RuntimeConfigMetadata {
+    pub config_version: i64,
+    pub config_updated_at: Option<i64>,
+    pub config_hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentRuntimeConfigFetchResponse {
+    pub config_version: i64,
+    pub config_updated_at: Option<i64>,
+    pub config_hash: String,
+    pub desired_runtime_config: AgentRuntimeConfigPatch,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RuntimeLoggingConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_size_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RuntimeGpuCollectorsConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AgentRuntimeConfigPatch {
+    pub config_version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heartbeat_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_poll_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_refresh_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_sample_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment_check_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_model_dirs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collector_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collector_max_output_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<RuntimeLoggingConfigPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_collectors: Option<RuntimeGpuCollectorsConfigPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_config_updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -92,10 +162,10 @@ impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
             config_version: 0,
-            heartbeat_interval_secs: 15,
-            metrics_sample_interval_secs: 15,
-            task_poll_interval_secs: 15,
-            config_refresh_interval_secs: 60,
+            heartbeat_interval_secs: 5,
+            metrics_sample_interval_secs: 10,
+            task_poll_interval_secs: 2,
+            config_refresh_interval_secs: 10,
             command_timeout_secs: 5,
             environment_check_timeout_secs: 5,
             allowed_model_dirs: Vec::new(),
@@ -128,17 +198,14 @@ impl AgentRuntimeConfig {
                 anyhow::bail!("{name} must be between {min} and 3600");
             }
         }
-        for (name, value) in [
-            ("command_timeout_secs", self.command_timeout_secs),
-            (
-                "environment_check_timeout_secs",
-                self.environment_check_timeout_secs,
-            ),
-            ("collector_timeout_secs", self.collector_timeout_secs),
-        ] {
-            if !(1..=86_400).contains(&value) {
-                anyhow::bail!("{name} must be between 1 and 86400");
-            }
+        if !(1..=86_400).contains(&self.command_timeout_secs) {
+            anyhow::bail!("command_timeout_secs must be between 1 and 86400");
+        }
+        if !(3..=120).contains(&self.environment_check_timeout_secs) {
+            anyhow::bail!("environment_check_timeout_secs must be between 3 and 120");
+        }
+        if !(1..=86_400).contains(&self.collector_timeout_secs) {
+            anyhow::bail!("collector_timeout_secs must be between 1 and 86400");
         }
         if self.collector_max_output_bytes == 0
             || self.collector_max_output_bytes > 16 * 1024 * 1024
@@ -288,7 +355,6 @@ pub struct AgentTaskPollRequest {
 #[derive(Debug, Deserialize)]
 pub struct AgentTaskPollResponse {
     pub task: Option<AgentTask>,
-    pub desired_runtime_config: Option<AgentRuntimeConfig>,
 }
 
 #[derive(Debug, Deserialize)]

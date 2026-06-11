@@ -45,7 +45,7 @@ impl Default for Config {
             password_policy: crate::repository::PasswordPolicy::default(),
             session_policy: crate::repository::SessionPolicy::default(),
             log_policy: crate::platform_log::LogPolicy::default(),
-            log_file: "lightai-server.log".to_string(),
+            log_file: crate::platform_log::SERVER_SERVICE_LOG_FILE.to_string(),
             log_append: true,
         }
     }
