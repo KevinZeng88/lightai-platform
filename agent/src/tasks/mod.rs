@@ -115,7 +115,64 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                         runtime_config.read().await.task_poll_interval_secs
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "agent task long poll failed");
+                        if is_task_poll_unauthorized(&error) {
+                            tracing::warn!(
+                                node_id = %agent_state.node_id,
+                                "task_poll_unauthorized"
+                            );
+                            let _ = platform_log::append(
+                                &runtime_config.read().await.log_policy,
+                                AGENT_SERVICE_LOG_FILE,
+                                "warn",
+                                "Task poll unauthorized, re-registering",
+                            )
+                            .await;
+                            match crate::heartbeat::register(&client, &config).await {
+                                Ok(registered) => {
+                                    if let Err(e) = state::save(
+                                        &config.state_path,
+                                        &AgentState {
+                                            node_id: registered.state.node_id.clone(),
+                                            agent_token: registered.state.agent_token.clone(),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(error = %e, "re_register_save_state_failed");
+                                    }
+                                    if let Err(e) = runtime_config
+                                        .write()
+                                        .await
+                                        .apply_server_config(Some(registered.runtime_config))
+                                    {
+                                        tracing::warn!(error = %e, "re_register_apply_config_failed");
+                                    }
+                                    tracing::info!(
+                                        node_id = %registered.state.node_id,
+                                        "re_register_success"
+                                    );
+                                    let _ = platform_log::append(
+                                        &runtime_config.read().await.log_policy,
+                                        AGENT_SERVICE_LOG_FILE,
+                                        "info",
+                                        "Agent re-registered successfully after task poll 401",
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "re_register_failed");
+                                    let _ = platform_log::append(
+                                        &runtime_config.read().await.log_policy,
+                                        AGENT_SERVICE_LOG_FILE,
+                                        "error",
+                                        &format!("Re-register failed after task poll 401: {e}"),
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            tracing::warn!(%error, "agent task long poll failed");
+                        }
                         5
                     }
                 }
@@ -130,6 +187,13 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
             sleep(Duration::from_secs(sleep_secs)).await;
         }
     }
+}
+
+fn is_task_poll_unauthorized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|status| status == reqwest::StatusCode::UNAUTHORIZED)
 }
 
 pub struct RunOnceContext<'a> {
@@ -165,10 +229,12 @@ pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<Option<Agen
             },
         )
         .await?;
+    let task_count = usize::from(response.task.is_some());
+    let poll_duration_ms = poll_started.elapsed().as_millis();
     tracing::debug!(
         node_id = %state.node_id,
-        task_count = usize::from(response.task.is_some()),
-        duration_ms = poll_started.elapsed().as_millis(),
+        task_count,
+        duration_ms = poll_duration_ms,
         "task_poll_success"
     );
     let next_config = response.desired_runtime_config;

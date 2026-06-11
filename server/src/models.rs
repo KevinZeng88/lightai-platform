@@ -231,10 +231,10 @@ impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
             config_version: 0,
-            heartbeat_interval_secs: 15,
-            metrics_sample_interval_secs: 15,
-            task_poll_interval_secs: 15,
-            config_refresh_interval_secs: 60,
+            heartbeat_interval_secs: 5,
+            metrics_sample_interval_secs: 10,
+            task_poll_interval_secs: 2,
+            config_refresh_interval_secs: 10,
             command_timeout_secs: 5,
             environment_check_timeout_secs: 5,
             allowed_model_dirs: Vec::new(),

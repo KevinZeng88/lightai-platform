@@ -42,5 +42,5 @@ use support::{
     validate_json_field, validate_model_type, validate_non_empty, validate_one_of, validate_path,
     validate_runtime_entrypoints, INSTANCE_LOG_TIMEOUT_SECS, LOG_READ_TIMEOUT_SECS,
     MODEL_FILE_CLEANUP_TIMEOUT_SECS, MODEL_FILE_VERIFY_TIMEOUT_SECS,
-    MODEL_INSTANCE_TASK_TIMEOUT_SECS, RUNTIME_ENVIRONMENT_CHECK_TIMEOUT_SECS,
+    MODEL_INSTANCE_TASK_TIMEOUT_SECS,
 };
