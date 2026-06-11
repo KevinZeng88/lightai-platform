@@ -15,8 +15,7 @@ pub struct RegisterRequest {
 pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
-    pub heartbeat_interval_secs: u64,
-    pub desired_runtime_config: Option<AgentRuntimeConfig>,
+    pub desired_runtime_config: AgentRuntimeConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +231,7 @@ pub struct HeartbeatRequest {
     pub metrics: NodeMetrics,
     pub gpus: Vec<GpuMetrics>,
     pub collector_errors: Vec<String>,
+    pub collector_diagnostics: Vec<String>,
     /// Aggregated GPU collector status for the current heartbeat cycle.
     /// One of: "no_collector_configured", "collector_configured_but_failed",
     /// "collector_ok_no_devices", "collector_ok_devices_found".

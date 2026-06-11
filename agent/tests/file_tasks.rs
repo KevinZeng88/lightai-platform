@@ -241,6 +241,31 @@ async fn platform_log_rotates_and_sanitizes_sensitive_lines() {
 }
 
 #[tokio::test]
+async fn configured_agent_log_file_does_not_create_default_log_file() {
+    let log_dir = unique_temp_path("agent-custom-platform-log");
+    let policy = LogPolicy {
+        log_dir: log_dir.to_string_lossy().to_string(),
+        log_file: "agent-debug.log".to_string(),
+        ..LogPolicy::default()
+    };
+
+    platform_log::append(
+        &policy,
+        "lightai-agent.log",
+        "info",
+        "registered and exiting",
+    )
+    .await
+    .unwrap();
+
+    assert!(log_dir.join("agent-debug.log").exists());
+    assert!(!log_dir.join("lightai-agent.log").exists());
+
+    let _ = fs::remove_file(log_dir.join("agent-debug.log"));
+    let _ = fs::remove_dir(log_dir);
+}
+
+#[tokio::test]
 async fn agent_service_log_reads_lightai_agent_log() {
     let log_dir = unique_temp_path("agent-service-log");
     fs::create_dir_all(&log_dir).unwrap();

@@ -325,6 +325,11 @@ fn is_authorized_for_path(user: &AuthUser, method: &axum::http::Method, path: &s
     if path.starts_with("/api/auth/") || path == "/api/frontend-errors" {
         return true;
     }
+    if matches!(*method, axum::http::Method::GET)
+        && matches!(path, "/api/config/agent" | "/api/config/agent/global")
+    {
+        return true;
+    }
     if path.starts_with("/api/users")
         || path.starts_with("/api/groups")
         || path.starts_with("/api/config")

@@ -66,10 +66,23 @@ url = "${SERVER_URL}"
 ca_cert_path = "./certs/ca.crt"
 insecure_skip_tls_verify = false
 
+[logging]
+level = "info"
+dir = "./logs"
+file = "lightai-agent.log"
+append = true
+max_size_mb = 100
+retention_days = 14
+max_files = 20
+
 [gpu_collectors]
 root = "./collectors/gpu"
 mode = "explicit"
 enabled = ["nvidia-wsl"]
+
+# Configure vendor tool paths through per-collector environment variables:
+# [gpu_collectors.env.metax]
+# MX_SMI = "/usr/bin/mx-smi"
 TOML
 
 echo "[3/3] Initialization complete."

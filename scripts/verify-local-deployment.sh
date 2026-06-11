@@ -208,7 +208,7 @@ if [ -f run/lightai-server.pid ] && kill -0 "$(cat run/lightai-server.pid)" 2>/d
     echo "Server already running (pid $(cat run/lightai-server.pid))"
     exit 0
 fi
-nohup bin/lightai-server --config lightai-server.toml > logs/lightai-server.log 2>&1 &
+nohup bin/lightai-server --config lightai-server.toml > logs/server-stdout.log 2> logs/server-stderr.log &
 echo $! > run/lightai-server.pid
 echo "Server started (pid $!)"
 SCRIPT
@@ -248,7 +248,7 @@ if [ -f run/lightai-agent.pid ] && kill -0 "$(cat run/lightai-agent.pid)" 2>/dev
     echo "Agent already running (pid $(cat run/lightai-agent.pid))"
     exit 0
 fi
-nohup bin/lightai-agent --config lightai-agent.toml > logs/lightai-agent.log 2>&1 &
+nohup bin/lightai-agent --config lightai-agent.toml > logs/agent-stdout.log 2> logs/agent-stderr.log &
 echo $! > run/lightai-agent.pid
 echo "Agent started (pid $!)"
 SCRIPT

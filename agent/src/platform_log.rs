@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+static GLOBAL_POLICY: OnceLock<Mutex<LogPolicy>> = OnceLock::new();
 static LOG_WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static LOG_FILTER_HANDLE: OnceLock<
     tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
@@ -79,6 +80,21 @@ pub fn validate_policy(policy: &LogPolicy) -> anyhow::Result<()> {
         anyhow::bail!("log_retention_days must be between 0 and 3650");
     }
     Ok(())
+}
+
+pub fn set_global(policy: LogPolicy) {
+    let lock = GLOBAL_POLICY.get_or_init(|| Mutex::new(LogPolicy::default()));
+    if let Ok(mut current) = lock.lock() {
+        *current = policy;
+    }
+}
+
+pub fn global() -> LogPolicy {
+    GLOBAL_POLICY
+        .get_or_init(|| Mutex::new(LogPolicy::default()))
+        .lock()
+        .map(|policy| policy.clone())
+        .unwrap_or_default()
 }
 
 pub fn set_filter_handle(

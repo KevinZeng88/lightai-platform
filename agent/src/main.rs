@@ -130,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     platform_log::set_filter_handle(filter_handle);
     let default_log_policy = config.log_policy.clone();
+    platform_log::set_global(default_log_policy.clone());
 
     platform_log::append(
         &default_log_policy,
@@ -190,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
         .map(|records| records.len())
         .unwrap_or(0);
     let _ = lightai_agent::platform_log::append(
-        &lightai_agent::platform_log::LogPolicy::default(),
+        &default_log_policy,
         "lightai-agent.log",
         "info",
         &format!(

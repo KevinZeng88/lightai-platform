@@ -96,7 +96,7 @@ async fn run_once(
         }
         None => {
             let registered = register(&client, config).await?;
-            next_config = Some(registered.agent_config.clone());
+            next_config = Some(registered.runtime_config.clone());
             registered.state
         }
     };
@@ -136,8 +136,8 @@ async fn run_once(
     let report = gpu::collect_gpus_report(&collector_cfg).await;
     let collector_status = report.status;
     let gpus = report.gpus;
-    let mut collector_errors = report.errors;
-    collector_errors.extend(report.diagnostics);
+    let collector_errors = report.errors;
+    let collector_diagnostics = report.diagnostics;
 
     // Enhance collector_errors with registry match details when relevant.
     let collector_errors = enhance_collector_errors(collector_errors, &fetched_registry);
@@ -192,6 +192,7 @@ async fn run_once(
         metrics: metrics_collector.collect(),
         gpus,
         collector_errors,
+        collector_diagnostics,
         collector_status: collector_status.as_str().to_string(),
         effective_runtime_config: runtime_config.to_effective_runtime_config(),
         managed_instances,
@@ -248,7 +249,7 @@ async fn run_once(
             )
             .await;
             let registered = register(&client, config).await?;
-            next_config = Some(registered.agent_config.clone());
+            next_config = Some(registered.runtime_config.clone());
             agent_state = registered.state;
             let request = HeartbeatRequest {
                 node_id: agent_state.node_id.clone(),
@@ -287,7 +288,7 @@ async fn run_once(
 
 struct RegisteredAgent {
     state: AgentState,
-    agent_config: AgentRuntimeConfig,
+    runtime_config: AgentRuntimeConfig,
 }
 
 async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<RegisteredAgent> {
@@ -318,7 +319,7 @@ async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<Regi
         "register_success"
     );
     let _ = platform_log::append(
-        &LogPolicy::default(),
+        &config.log_policy,
         "lightai-agent.log",
         "info",
         &format!("Agent registered successfully node_id={}", response.node_id),
@@ -326,13 +327,7 @@ async fn register(client: &ServerClient, config: &Config) -> anyhow::Result<Regi
     .await;
     Ok(RegisteredAgent {
         state,
-        agent_config: response
-            .desired_runtime_config
-            .unwrap_or_else(|| AgentRuntimeConfig {
-                config_version: 0,
-                heartbeat_interval_secs: response.heartbeat_interval_secs,
-                ..AgentRuntimeConfig::default()
-            }),
+        runtime_config: response.desired_runtime_config,
     })
 }
 
@@ -459,6 +454,7 @@ impl RuntimeConfig {
         self.log_policy.log_max_file_bytes = config.logging.max_size_mb * 1024 * 1024;
         self.log_policy.log_retention_days = config.logging.retention_days;
         self.log_policy.log_retention_files = config.logging.max_files;
+        platform_log::set_global(self.log_policy.clone());
         self.collector_mode = config.gpu_collectors.mode;
         self.collector_enabled = config.gpu_collectors.enabled;
         self.collector_disabled = config.gpu_collectors.disabled;

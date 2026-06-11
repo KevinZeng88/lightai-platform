@@ -125,7 +125,6 @@ pub struct RegisterRequest {
 pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
-    pub heartbeat_interval_secs: u64,
     pub desired_runtime_config: AgentRuntimeConfig,
 }
 
@@ -139,6 +138,8 @@ pub struct HeartbeatRequest {
     pub gpus: Vec<GpuMetrics>,
     #[serde(default)]
     pub collector_errors: Vec<String>,
+    #[serde(default)]
+    pub collector_diagnostics: Vec<String>,
     #[serde(default = "default_collector_status")]
     pub collector_status: String,
     pub effective_runtime_config: Option<EffectiveRuntimeConfig>,
@@ -453,6 +454,7 @@ pub struct NodeView {
     /// Recent collector errors (truncated summary, one per error type).
     #[serde(default)]
     pub collector_errors: Vec<String>,
+    pub collector_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

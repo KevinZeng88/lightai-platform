@@ -154,7 +154,13 @@ async fn register_returns_node_id_and_stores_only_token_hash() {
     let token = json["agent_token"].as_str().unwrap();
     assert!(!node_id.is_empty());
     assert!(token.len() >= 32);
-    assert_eq!(json["heartbeat_interval_secs"], 15);
+    assert!(json.get("heartbeat_interval_secs").is_none());
+    assert_eq!(
+        json["desired_runtime_config"]["heartbeat_interval_secs"],
+        15
+    );
+    assert!(json["desired_runtime_config"]["logging"].is_object());
+    assert!(json["desired_runtime_config"]["gpu_collectors"].is_object());
 
     let row = sqlx::query("SELECT token_hash, token_prefix FROM nodes WHERE id = ?")
         .bind(node_id)
@@ -254,6 +260,98 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
 }
 
 #[tokio::test]
+async fn web_config_masks_env_values_but_agent_receives_saved_values() {
+    let (pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+    let token = registered["agent_token"].as_str().unwrap();
+
+    let (status, response) = cp_request(
+        app.clone(),
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({
+            "gpu_collectors": {
+                "env": {
+                    "metax": {
+                        "MX_SMI": "/opt/maca/bin/mx-smi"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["policy"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        ""
+    );
+    assert_eq!(
+        response["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        ""
+    );
+    assert!(!response.to_string().contains("/opt/maca/bin/mx-smi"));
+
+    let (status, _) = cp_request(
+        app.clone(),
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({
+            "gpu_collectors": {
+                "env": {
+                    "metax": {
+                        "MX_SMI": ""
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT policy_json FROM agent_config_policies WHERE scope = 'node' AND node_id = ?",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored.contains("/opt/maca/bin/mx-smi"));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/agent/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "node_id": node_id,
+                        "sampled_at": 1_700_000_000i64,
+                        "metrics": {},
+                        "gpus": [],
+                        "collector_errors": [],
+                        "collector_diagnostics": [],
+                        "collector_status": "collector_ok_no_devices",
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        heartbeat_json["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        "/opt/maca/bin/mx-smi"
+    );
+}
+
+#[tokio::test]
 async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
     let (pool, app) = test_app().await;
     let registered = register_node(app.clone()).await;
@@ -293,6 +391,7 @@ async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
                             "collector": "nvidia-wsl"
                         }],
                         "collector_errors": [],
+                        "collector_diagnostics": ["nvidia-wsl: nvidia-smi not executable"],
                         "collector_status": "collector_ok_devices_found",
                         "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
@@ -321,6 +420,23 @@ async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
     assert_eq!(node["gpus"].as_array().unwrap().len(), 1);
     assert_eq!(node["gpus"][0]["gpu_key"], "nvidia:GPU-test");
     assert_eq!(node["gpus"][0]["name"], "A100");
+    assert_eq!(node["collector_errors"], json!([]));
+    assert_eq!(
+        node["collector_diagnostics"],
+        json!(["nvidia-wsl: nvidia-smi not executable"])
+    );
+    assert_eq!(
+        node["effective_runtime_config"]["heartbeat_interval_secs"],
+        15
+    );
+
+    let legacy_heartbeat: Option<i64> =
+        sqlx::query_scalar("SELECT heartbeat_interval_secs FROM node_status WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(legacy_heartbeat, None);
 
     let (_, metrics_resp) = cp_request(
         app.clone(),
@@ -564,6 +680,13 @@ async fn collector_registry_repeat_init_idempotent() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+    let runtime_columns = sqlx::query("PRAGMA table_info(node_runtime_config_status)")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(runtime_columns
+        .iter()
+        .any(|row| row.get::<String, _>("name") == "collector_diagnostics_json"));
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Executor, SqlitePool};
+use sqlx::{Executor, Row, SqlitePool};
 use std::str::FromStr;
 
 pub async fn connect(database_url: &str) -> anyhow::Result<SqlitePool> {
@@ -47,6 +47,24 @@ pub async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
         include_str!("../../migrations/0006_agent_runtime_config.sql"),
     )
     .await?;
+    ensure_node_runtime_config_columns(pool).await?;
+    Ok(())
+}
+
+async fn ensure_node_runtime_config_columns(pool: &SqlitePool) -> anyhow::Result<()> {
+    let columns = sqlx::query("PRAGMA table_info(node_runtime_config_status)")
+        .fetch_all(pool)
+        .await?;
+    if !columns
+        .iter()
+        .any(|row| row.get::<String, _>("name") == "collector_diagnostics_json")
+    {
+        pool.execute(
+            "ALTER TABLE node_runtime_config_status \
+             ADD COLUMN collector_diagnostics_json TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
+    }
     Ok(())
 }
 

@@ -119,6 +119,17 @@ fn registration_interval_overrides_config_interval_for_next_sleep() {
 }
 
 #[test]
+fn register_response_requires_desired_runtime_config() {
+    let response =
+        serde_json::from_value::<lightai_agent::models::RegisterResponse>(serde_json::json!({
+            "node_id": "node-1",
+            "agent_token": "token",
+            "heartbeat_interval_secs": 15
+        }));
+    assert!(response.is_err());
+}
+
+#[test]
 fn runtime_config_applies_server_config_and_reports_effective_values() {
     let config = Config::default();
     let mut runtime = heartbeat::RuntimeConfig::from_config(&config);

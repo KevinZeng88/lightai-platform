@@ -48,6 +48,8 @@ export interface NodeStatus {
   collector_status: string
   /** Recent collector error summaries (one per error type) */
   collector_errors: string[]
+  /** Non-fatal collector availability and parsing diagnostics */
+  collector_diagnostics: string[]
 }
 
 export interface RuntimeLoggingConfig {

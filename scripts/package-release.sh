@@ -109,7 +109,9 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-nohup bin/lightai-agent --config "$CONFIG_FILE" > logs/lightai-agent.log 2>&1 &
+# Configure vendor tool paths in lightai-agent.toml, for example
+# [gpu_collectors.env.metax] MX_SMI = "/usr/bin/mx-smi".
+nohup bin/lightai-agent --config "$CONFIG_FILE" > logs/agent-stdout.log 2> logs/agent-stderr.log &
 echo $! > run/lightai-agent.pid
 echo "Agent started (pid $!)"
 SCRIPT
@@ -184,12 +186,14 @@ ttl_secs = 43200
 idle_timeout_secs = 7200
 secure_cookie = false
 
-[logs]
+[logging]
 dir = "logs"
 level = "info"
-max_file_bytes = 10485760
-retention_files = 5
-retention_days = 30
+file = "lightai-server.log"
+append = true
+max_size_mb = 100
+max_files = 20
+retention_days = 14
 TOML
 
 # ── 5. Check dynamic library dependencies ──

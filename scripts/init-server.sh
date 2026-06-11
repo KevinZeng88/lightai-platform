@@ -74,12 +74,14 @@ ttl_secs = 43200
 idle_timeout_secs = 7200
 secure_cookie = true
 
-[logs]
+[logging]
 dir = "logs"
 level = "info"
-max_file_bytes = 10485760
-retention_files = 5
-retention_days = 30
+file = "lightai-server.log"
+append = true
+max_size_mb = 100
+max_files = 20
+retention_days = 14
 TOML
 
 echo "[4/5] Registering GPU collectors..."

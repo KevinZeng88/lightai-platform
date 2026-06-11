@@ -1034,7 +1034,6 @@ async fn try_register(
     Ok(RegisterResponse {
         node_id: node_id.clone(),
         agent_token: token.to_string(),
-        heartbeat_interval_secs: HEARTBEAT_INTERVAL_SECS,
         desired_runtime_config: desired_runtime_config(pool, &node_id).await?,
     })
 }
@@ -1073,6 +1072,7 @@ pub async fn any_node_with_token(pool: &SqlitePool, token: &str) -> anyhow::Resu
 pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> anyhow::Result<()> {
     let now = now_unix_secs();
     let errors_json = serde_json::to_string(&request.collector_errors)?;
+    let diagnostics_json = serde_json::to_string(&request.collector_diagnostics)?;
     let effective_runtime_config = request.effective_runtime_config.clone();
     let managed_instances = request.managed_instances.clone();
     let mut tx = pool.begin().await?;
@@ -1095,13 +1095,9 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
         INSERT INTO node_status (
             node_id, cpu_usage_percent, memory_total_bytes, memory_used_bytes,
             disk_total_bytes, disk_used_bytes, collector_errors_json, collector_status,
-            updated_at,
-            agent_config_version, heartbeat_interval_secs, metrics_sample_interval_secs,
-            task_poll_interval_secs, config_refresh_interval_secs, command_timeout_secs,
-            environment_check_timeout_secs, allowed_model_dirs_json, collector_timeout_secs,
-            collector_max_output_bytes, last_config_updated_at
+            updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id) DO UPDATE SET
             cpu_usage_percent = excluded.cpu_usage_percent,
             memory_total_bytes = excluded.memory_total_bytes,
@@ -1110,18 +1106,7 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
             disk_used_bytes = excluded.disk_used_bytes,
             collector_errors_json = excluded.collector_errors_json,
             collector_status = excluded.collector_status,
-            updated_at = excluded.updated_at,
-            agent_config_version = excluded.agent_config_version,
-            heartbeat_interval_secs = excluded.heartbeat_interval_secs,
-            metrics_sample_interval_secs = excluded.metrics_sample_interval_secs,
-            task_poll_interval_secs = excluded.task_poll_interval_secs,
-            config_refresh_interval_secs = excluded.config_refresh_interval_secs,
-            command_timeout_secs = excluded.command_timeout_secs,
-            environment_check_timeout_secs = excluded.environment_check_timeout_secs,
-            allowed_model_dirs_json = excluded.allowed_model_dirs_json,
-            collector_timeout_secs = excluded.collector_timeout_secs,
-            collector_max_output_bytes = excluded.collector_max_output_bytes,
-            last_config_updated_at = excluded.last_config_updated_at
+            updated_at = excluded.updated_at
         "#,
     )
     .bind(&request.node_id)
@@ -1133,62 +1118,6 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
     .bind(errors_json)
     .bind(&request.collector_status)
     .bind(request.sampled_at)
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.config_version),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.heartbeat_interval_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.metrics_sample_interval_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.task_poll_interval_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.config_refresh_interval_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.command_timeout_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.environment_check_timeout_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| serde_json::to_string(&config.allowed_model_dirs))
-            .transpose()?,
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.collector_timeout_secs as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .map(|config| config.collector_max_output_bytes as i64),
-    )
-    .bind(
-        effective_runtime_config
-            .as_ref()
-            .and_then(|config| config.last_config_updated_at),
-    )
     .execute(&mut *tx)
     .await?;
 
@@ -1198,16 +1127,18 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
             INSERT INTO node_runtime_config_status (
                 node_id, effective_runtime_config_json, applied_status,
                 requires_restart_fields_json, last_apply_error,
-                runtime_config_source, runtime_config_reported_at
+                runtime_config_source, runtime_config_reported_at,
+                collector_diagnostics_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 effective_runtime_config_json = excluded.effective_runtime_config_json,
                 applied_status = excluded.applied_status,
                 requires_restart_fields_json = excluded.requires_restart_fields_json,
                 last_apply_error = excluded.last_apply_error,
                 runtime_config_source = excluded.runtime_config_source,
-                runtime_config_reported_at = excluded.runtime_config_reported_at
+                runtime_config_reported_at = excluded.runtime_config_reported_at,
+                collector_diagnostics_json = excluded.collector_diagnostics_json
             "#,
         )
         .bind(&request.node_id)
@@ -1217,6 +1148,7 @@ pub async fn record_heartbeat(pool: &SqlitePool, request: HeartbeatRequest) -> a
         .bind(config.last_apply_error.as_deref())
         .bind(&config.source)
         .bind(request.sampled_at)
+        .bind(diagnostics_json)
         .execute(&mut *tx)
         .await?;
     }
@@ -1489,16 +1421,10 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<NodeListResponse> {
                n.registered_at, n.updated_at, n.last_heartbeat_at,
                s.cpu_usage_percent, s.memory_total_bytes, s.memory_used_bytes,
                s.disk_total_bytes, s.disk_used_bytes,
-               s.agent_config_version, s.heartbeat_interval_secs,
-               s.metrics_sample_interval_secs, s.task_poll_interval_secs,
-               s.config_refresh_interval_secs, s.command_timeout_secs,
-               s.environment_check_timeout_secs, s.allowed_model_dirs_json,
-               s.collector_timeout_secs, s.collector_max_output_bytes,
                s.collector_errors_json, s.collector_status,
-               s.last_config_updated_at,
                r.effective_runtime_config_json, r.applied_status,
                r.requires_restart_fields_json, r.last_apply_error,
-               r.runtime_config_reported_at
+               r.runtime_config_reported_at, r.collector_diagnostics_json
         FROM nodes n
         LEFT JOIN node_status s ON s.node_id = n.id
         LEFT JOIN node_runtime_config_status r ON r.node_id = n.id
@@ -1552,6 +1478,12 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<NodeListResponse> {
             .as_deref()
             .and_then(|val| serde_json::from_str(val).ok())
             .unwrap_or_default();
+        let collector_diagnostics: Vec<String> = row
+            .try_get::<Option<String>, _>("collector_diagnostics_json")
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
         let collector_status: String =
             row.try_get::<String, _>("collector_status")
                 .unwrap_or_else(|_| {
@@ -1579,7 +1511,7 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<NodeListResponse> {
             last_heartbeat_at,
             metrics,
             effective_runtime_config,
-            desired_runtime_config,
+            desired_runtime_config: redact_runtime_config(desired_runtime_config),
             applied_status: row
                 .try_get::<Option<String>, _>("applied_status")
                 .ok()
@@ -1603,6 +1535,7 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<NodeListResponse> {
             gpus,
             collector_status,
             collector_errors,
+            collector_diagnostics,
         });
     }
 
@@ -1856,8 +1789,46 @@ fn merge_runtime_patch(current: &mut AgentRuntimeConfigPatch, patch: AgentRuntim
         if gpu.disabled.is_some() {
             current_gpu.disabled = gpu.disabled;
         }
-        if gpu.env.is_some() {
-            current_gpu.env = gpu.env;
+        if let Some(env_patch) = gpu.env {
+            let current_env = current_gpu.env.get_or_insert_with(Default::default);
+            merge_collector_env(current_env, env_patch);
+        }
+    }
+}
+
+fn merge_collector_env(
+    current: &mut std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    patch: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) {
+    for (collector_id, variables) in patch {
+        let current_variables = current.entry(collector_id).or_default();
+        for (key, value) in variables {
+            if !value.is_empty() {
+                current_variables.insert(key, value);
+            }
+        }
+    }
+}
+
+fn redact_runtime_config(mut config: AgentRuntimeConfig) -> AgentRuntimeConfig {
+    for variables in config.gpu_collectors.env.values_mut() {
+        for value in variables.values_mut() {
+            value.clear();
+        }
+    }
+    config
+}
+
+fn redact_runtime_patch(patch: &mut AgentRuntimeConfigPatch) {
+    let Some(gpu_collectors) = patch.gpu_collectors.as_mut() else {
+        return;
+    };
+    let Some(env) = gpu_collectors.env.as_mut() else {
+        return;
+    };
+    for variables in env.values_mut() {
+        for value in variables.values_mut() {
+            value.clear();
         }
     }
 }
@@ -1942,13 +1913,15 @@ async fn agent_config_policy_view(
         Some(node_id) => read_effective_runtime_status(pool, node_id).await?,
         None => None,
     };
+    let mut public_policy = policy;
+    redact_runtime_patch(&mut public_policy);
     Ok(AgentRuntimeConfigView {
         scope: scope.to_string(),
         node_id: node_id.map(str::to_string),
         version,
         updated_at,
-        policy,
-        desired_runtime_config,
+        policy: public_policy,
+        desired_runtime_config: redact_runtime_config(desired_runtime_config),
         effective_runtime_config: status.as_ref().and_then(|value| value.0.clone()),
         applied_status: status
             .as_ref()

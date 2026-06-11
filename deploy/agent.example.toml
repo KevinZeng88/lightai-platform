@@ -14,6 +14,15 @@ server_url = "http://127.0.0.1:18080"
 # Agent state file path.
 state_path = "data/agent-state.toml"
 
+[logging]
+level = "info"
+dir = "./logs"
+file = "lightai-agent.log"
+append = true
+max_size_mb = 100
+retention_days = 14
+max_files = 20
+
 # ── GPU / accelerator collector configuration ──
 #
 # If [gpu_collectors] is NOT configured (root is absent), the Agent will NOT
@@ -39,3 +48,7 @@ root = "./collectors/gpu"
 mode = "explicit"         # "explicit" (only enabled list) or "auto" (scan all)
 enabled = ["nvidia-wsl"]
 # disabled = []
+
+# Environment variables are scoped to one collector id.
+# [gpu_collectors.env.metax]
+# MX_SMI = "/usr/bin/mx-smi"

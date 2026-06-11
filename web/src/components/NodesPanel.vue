@@ -250,7 +250,7 @@
             采集器执行失败：{{ selectedNode.collector_errors?.join('；') || '未知错误' }}
           </p>
           <p v-else-if="selectedNode.collector_status === 'collector_ok_no_devices'" class="gpu-empty-reason">
-            采集器执行成功但未发现 GPU 设备
+            采集器未发现 GPU 设备
           </p>
           <p v-else class="gpu-empty-reason">
             当前节点无 GPU 数据
@@ -258,6 +258,14 @@
         </div>
       </template>
     </el-empty>
+    <el-alert
+      v-if="selectedNode.collector_diagnostics?.length"
+      title="采集器可用性诊断"
+      :description="selectedNode.collector_diagnostics.join('；')"
+      type="info"
+      :closable="false"
+      class="alert"
+    />
   </el-card>
   <el-card v-else shadow="never" class="section-card">
     <template #header>GPU 列表</template>
