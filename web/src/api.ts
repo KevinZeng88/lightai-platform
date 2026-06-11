@@ -1,7 +1,8 @@
 import type {
-  AgentConfigPoliciesResponse,
-  AgentConfigPolicy,
-  AgentConfigPolicyView,
+  DockerImageListResponse,
+  AgentRuntimeConfigPoliciesResponse,
+  AgentRuntimeConfigPatch,
+  AgentRuntimeConfigView,
   AuditEvent,
   GpuMetricSample,
   MetricSampleResponse,
@@ -258,21 +259,21 @@ export async function fetchNodes(): Promise<NodeStatus[]> {
   return payload.nodes
 }
 
-export async function fetchAgentConfigPolicies(): Promise<AgentConfigPoliciesResponse> {
+export async function fetchAgentConfigPolicies(): Promise<AgentRuntimeConfigPoliciesResponse> {
   return sendJson('/api/config/agent', 'GET')
 }
 
 export async function updateGlobalAgentConfigPolicy(
-  payload: AgentConfigPolicy
-): Promise<AgentConfigPolicyView> {
-  return sendJson('/api/config/agent/global', 'PUT', payload)
+  payload: AgentRuntimeConfigPatch
+): Promise<AgentRuntimeConfigView> {
+  return sendJson('/api/config/agent/global', 'PATCH', payload)
 }
 
 export async function updateNodeAgentConfigPolicy(
   nodeId: string,
-  payload: AgentConfigPolicy
-): Promise<AgentConfigPolicyView> {
-  return sendJson(`/api/nodes/${nodeId}/config`, 'PUT', payload)
+  payload: AgentRuntimeConfigPatch
+): Promise<AgentRuntimeConfigView> {
+  return sendJson(`/api/nodes/${nodeId}/config`, 'PATCH', payload)
 }
 
 export async function fetchNodeMetrics(
@@ -297,6 +298,10 @@ export async function fetchRuntimeEnvironments(): Promise<RuntimeEnvironment[]> 
     'GET'
   )
   return payload.runtime_environments
+}
+
+export async function fetchNodeDockerImages(nodeId: string): Promise<DockerImageListResponse> {
+  return sendJson(`/api/nodes/${nodeId}/docker/images`, 'GET')
 }
 
 export async function createRuntimeEnvironment(

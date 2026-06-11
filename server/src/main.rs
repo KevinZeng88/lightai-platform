@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 
 use lightai_server::{cert, config::Config, db, history_cleanup, platform_log, repository, routes};
+use tracing_subscriber::prelude::*;
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -147,14 +148,24 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ── Server mode ──
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .with_ansi(false)
-        .init();
-
     let config = load_server_config(cli_config_path.as_deref())?;
+    platform_log::set_global(config.log_policy.clone());
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.log_policy.log_level));
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer().with_ansi(false))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(platform_log::main_log_writer(config.log_policy.clone())),
+        )
+        .init();
+    let previous_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!(panic = %info, "server_panic");
+        previous_panic_hook(info);
+    }));
     config.validate_auth()?;
 
     if !config.has_listener() {
@@ -165,7 +176,25 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    platform_log::set_global(config.log_policy.clone());
+    platform_log::append(
+        &config.log_policy,
+        platform_log::SERVER_SERVICE_LOG_FILE,
+        "info",
+        &format!(
+            "server_start service=server version={} working_dir={} database_url={} log_level={} log_path={}/{} stdout_fallback_path=logs/server-stdout.log stderr_fallback_path=logs/server-stderr.log append={} max_size_mb={} retention_days={} max_files={}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::current_dir()?.display(),
+            platform_log::sanitize_summary(&config.database_url, 256),
+            config.log_policy.log_level,
+            config.log_policy.log_dir,
+            config.log_file,
+            config.log_append,
+            config.log_policy.log_max_file_bytes / (1024 * 1024),
+            config.log_policy.log_retention_days,
+            config.log_policy.log_retention_files,
+        ),
+    )
+    .await?;
     let pool = db::connect(&config.database_url).await?;
     history_cleanup::spawn_cleanup_task(
         pool.clone(),

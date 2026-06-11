@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 /// Config loading source, for logging.
@@ -17,10 +19,23 @@ pub struct Config {
     pub state_path: String,
     pub ca_cert_path: Option<String>,
     pub insecure_skip_tls_verify: bool,
+    pub heartbeat_interval_secs: u64,
+    pub task_poll_interval_secs: u64,
+    pub config_refresh_interval_secs: u64,
+    pub metrics_sample_interval_secs: u64,
+    pub command_timeout_secs: u64,
+    pub environment_check_timeout_secs: u64,
+    pub allowed_model_dirs: Vec<String>,
+    pub collector_timeout_secs: u64,
+    pub collector_max_output_bytes: usize,
+    pub log_policy: crate::platform_log::LogPolicy,
+    pub log_file: String,
+    pub log_append: bool,
     pub collector_root: Option<String>,
     pub collector_mode: String,
     pub collector_enabled: Vec<String>,
     pub collector_disabled: Vec<String>,
+    pub collector_env: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Config {
@@ -32,10 +47,23 @@ impl Default for Config {
             state_path: "data/agent-state.toml".to_string(),
             ca_cert_path: Some("./certs/ca.crt".to_string()),
             insecure_skip_tls_verify: false,
+            heartbeat_interval_secs: 5,
+            task_poll_interval_secs: 2,
+            config_refresh_interval_secs: 10,
+            metrics_sample_interval_secs: 10,
+            command_timeout_secs: 5,
+            environment_check_timeout_secs: 5,
+            allowed_model_dirs: Vec::new(),
+            collector_timeout_secs: 5,
+            collector_max_output_bytes: 1024 * 1024,
+            log_policy: crate::platform_log::LogPolicy::default(),
+            log_file: crate::platform_log::AGENT_SERVICE_LOG_FILE.to_string(),
+            log_append: true,
             collector_root: Some("./collectors/gpu".to_string()),
             collector_mode: "explicit".to_string(),
             collector_enabled: vec!["nvidia-wsl".to_string()],
             collector_disabled: Vec::new(),
+            collector_env: BTreeMap::new(),
         }
     }
 }
@@ -104,6 +132,33 @@ impl Config {
             if let Some(value) = agent.state_path {
                 config.state_path = value;
             }
+            if let Some(value) = agent.heartbeat_interval_secs {
+                config.heartbeat_interval_secs = value;
+            }
+            if let Some(value) = agent.task_poll_interval_secs {
+                config.task_poll_interval_secs = value;
+            }
+            if let Some(value) = agent.config_refresh_interval_secs {
+                config.config_refresh_interval_secs = value;
+            }
+            if let Some(value) = agent.metrics_sample_interval_secs {
+                config.metrics_sample_interval_secs = value;
+            }
+            if let Some(value) = agent.command_timeout_secs {
+                config.command_timeout_secs = value;
+            }
+            if let Some(value) = agent.environment_check_timeout_secs {
+                config.environment_check_timeout_secs = value;
+            }
+            if let Some(value) = agent.allowed_model_dirs {
+                config.allowed_model_dirs = value;
+            }
+            if let Some(value) = agent.collector_timeout_secs {
+                config.collector_timeout_secs = value;
+            }
+            if let Some(value) = agent.collector_max_output_bytes {
+                config.collector_max_output_bytes = value;
+            }
         }
         if let Some(server) = file_config.server {
             if let Some(value) = server.url {
@@ -115,6 +170,32 @@ impl Config {
             if let Some(value) = server.insecure_skip_tls_verify {
                 config.insecure_skip_tls_verify = value;
             }
+        }
+        if let Some(logging) = file_config.logging {
+            if let Some(value) = logging.level {
+                config.log_policy.log_level = value;
+            }
+            if let Some(value) = logging.dir {
+                config.log_policy.log_dir = value;
+            }
+            if let Some(value) = logging.file {
+                crate::platform_log::validate_log_file_name(&value)?;
+                config.log_file = value.clone();
+                config.log_policy.log_file = value;
+            }
+            if let Some(value) = logging.append {
+                config.log_append = value;
+            }
+            if let Some(value) = logging.max_size_mb {
+                config.log_policy.log_max_file_bytes = value.saturating_mul(1024 * 1024);
+            }
+            if let Some(value) = logging.retention_days {
+                config.log_policy.log_retention_days = value;
+            }
+            if let Some(value) = logging.max_files {
+                config.log_policy.log_retention_files = value;
+            }
+            crate::platform_log::validate_policy(&config.log_policy)?;
         }
 
         if let Some(gc) = file_config.gpu_collectors {
@@ -137,7 +218,10 @@ impl Config {
             if let Some(disabled) = gc.disabled {
                 config.collector_disabled = disabled;
             }
+            config.collector_env = gc.env;
         }
+
+        validate_runtime_values(&config)?;
 
         Ok(config)
     }
@@ -158,6 +242,7 @@ struct FileConfig {
     agent: Option<AgentSection>,
     server: Option<ServerSection>,
     gpu_collectors: Option<GpuCollectorsSection>,
+    logging: Option<LoggingSection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +252,51 @@ struct AgentSection {
     server_url: Option<String>,
     node_name: Option<String>,
     state_path: Option<String>,
+    heartbeat_interval_secs: Option<u64>,
+    task_poll_interval_secs: Option<u64>,
+    config_refresh_interval_secs: Option<u64>,
+    metrics_sample_interval_secs: Option<u64>,
+    command_timeout_secs: Option<u64>,
+    environment_check_timeout_secs: Option<u64>,
+    allowed_model_dirs: Option<Vec<String>>,
+    collector_timeout_secs: Option<u64>,
+    collector_max_output_bytes: Option<usize>,
+}
+
+fn validate_runtime_values(config: &Config) -> anyhow::Result<()> {
+    for (name, value, min) in [
+        ("heartbeat_interval_secs", config.heartbeat_interval_secs, 2),
+        ("task_poll_interval_secs", config.task_poll_interval_secs, 1),
+        (
+            "config_refresh_interval_secs",
+            config.config_refresh_interval_secs,
+            5,
+        ),
+        (
+            "metrics_sample_interval_secs",
+            config.metrics_sample_interval_secs,
+            1,
+        ),
+    ] {
+        if !(min..=3600).contains(&value) {
+            anyhow::bail!("{name} must be between {min} and 3600");
+        }
+    }
+    if !(1..=86_400).contains(&config.command_timeout_secs) {
+        anyhow::bail!("command_timeout_secs must be between 1 and 86400");
+    }
+    if !(3..=120).contains(&config.environment_check_timeout_secs) {
+        anyhow::bail!("environment_check_timeout_secs must be between 3 and 120");
+    }
+    if !(1..=86_400).contains(&config.collector_timeout_secs) {
+        anyhow::bail!("collector_timeout_secs must be between 1 and 86400");
+    }
+    if config.collector_max_output_bytes == 0
+        || config.collector_max_output_bytes > 16 * 1024 * 1024
+    {
+        anyhow::bail!("collector_max_output_bytes must be between 1 and 16777216");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,6 +314,20 @@ struct GpuCollectorsSection {
     mode: Option<String>,
     enabled: Option<Vec<String>>,
     disabled: Option<Vec<String>>,
+    #[serde(default)]
+    env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingSection {
+    level: Option<String>,
+    dir: Option<String>,
+    file: Option<String>,
+    append: Option<bool>,
+    max_size_mb: Option<u64>,
+    retention_days: Option<u64>,
+    max_files: Option<usize>,
 }
 
 fn hostname() -> String {
@@ -201,6 +345,17 @@ listen_addr = "127.0.0.1:18081"
 # Agent state file path.
 state_path = "data/agent-state.toml"
 
+# Local runtime defaults. Server runtime policy only overrides fields it explicitly sends.
+heartbeat_interval_secs = 5
+task_poll_interval_secs = 2
+config_refresh_interval_secs = 10
+metrics_sample_interval_secs = 10
+command_timeout_secs = 5
+environment_check_timeout_secs = 5
+allowed_model_dirs = []
+collector_timeout_secs = 5
+collector_max_output_bytes = 1048576
+
 [server]
 # LightAI Server URL (HTTPS required for production).
 url = "https://127.0.0.1:18443"
@@ -210,6 +365,15 @@ ca_cert_path = "./certs/ca.crt"
 
 # WARNING: Only for temporary diagnostics.  Never use in production.
 # insecure_skip_tls_verify = false
+
+[logging]
+level = "info"
+dir = "./logs"
+file = "lightai-agent.log"
+append = true
+max_size_mb = 100
+retention_days = 14
+max_files = 20
 
 # ── GPU / accelerator collector configuration ──
 # Paths are relative to the process CWD.
@@ -238,6 +402,10 @@ root = "./collectors/gpu"
 mode = "explicit"         # "explicit" (only enabled list) or "auto" (scan all)
 enabled = ["nvidia-wsl"]
 # disabled = []
+#
+# Optional environment variables are scoped to one collector id.
+# [gpu_collectors.env.metax]
+# MX_SMI = "/usr/bin/mx-smi"
 "#;
 
 #[cfg(test)]
@@ -277,6 +445,9 @@ root = "/opt/lightai/collectors/gpu"
 mode = "explicit"
 enabled = ["nvidia-wsl"]
 disabled = ["example-disabled"]
+
+[gpu_collectors.env.metax]
+MX_SMI = "/usr/bin/mx-smi"
 "#;
         let config = Config::from_toml(toml).unwrap();
         assert_eq!(
@@ -285,6 +456,7 @@ disabled = ["example-disabled"]
         );
         assert_eq!(config.collector_mode, "explicit");
         assert_eq!(config.collector_enabled, vec!["nvidia-wsl"]);
+        assert_eq!(config.collector_env["metax"]["MX_SMI"], "/usr/bin/mx-smi");
     }
 
     #[test]

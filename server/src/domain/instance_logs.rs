@@ -22,7 +22,6 @@ pub async fn read_agent_log(
     let now = now_unix_secs();
     let payload = serde_json::json!({
         "log_type": "agent_service",
-        "file_name": "lightai-agent.log",
         "max_bytes": max_bytes.min(512 * 1024)
     });
     sqlx::query(

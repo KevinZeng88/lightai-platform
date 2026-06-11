@@ -181,7 +181,9 @@ bin/lightai-server --reset-password <USERNAME> <PASSWORD>
 
 如需 GPU 指标：
 
-1. 将 collector 脚本放到 Agent 机器上（release 包已包含 `collectors/gpu/nvidia-wsl/` 示例）。
+1. 将 collector 脚本放到 Agent 机器上。release 包包含：
+   - `collectors/gpu/nvidia-wsl/`：NVIDIA WSL 示例。
+   - `collectors/gpu/metax/`：MetaX 示例，需要 Agent 节点已安装并可执行 `mx-smi`。
 2. 在 Server 端登记 collector：
 
 ```bash
@@ -193,9 +195,11 @@ LIGHTAI_SERVER_CONFIG=lightai-server.toml bin/lightai-server collector sync --ro
 
 # 单个 collector 登记
 bin/lightai-server --config lightai-server.toml collector register --dir collectors/gpu/nvidia-wsl
+bin/lightai-server --config lightai-server.toml collector register --dir collectors/gpu/metax
 
 # 预览
 bin/lightai-server --config lightai-server.toml collector inspect --root collectors/gpu
+bin/lightai-agent collector inspect collectors/gpu/metax
 ```
 
 3. 在 Web「配置页面 → 采集器登记」块点击「刷新」查看登记结果。
@@ -205,10 +209,24 @@ bin/lightai-server --config lightai-server.toml collector inspect --root collect
 
 - release 包已包含 `collectors/` 目录。
 - collector 子命令只读取 `collector.toml` 并计算脚本 hash，不执行采集脚本。
+- `collector.toml` 中的 `discover_sha256` / `metrics_sha256` 可以留空；inspect、register 和 sync 会按实际脚本计算。
 - 可以在 Server 运行时另开终端执行登记，不需要停止 Server。
 - 必须使用与正在运行 Server 相同的配置文件/数据库。
 - 如登记成功但 Web 看不到，优先检查是否写入了不同数据库。
 - 不要手工修改 collector hash，不要绕过 collector registry 安全机制。
+
+MetaX collector 只读取 `mx-smi -L` 和 `mx-smi` 输出，不安装驱动、MACA
+或 Python 依赖。本地开发和单元测试不需要 MetaX GPU。真实 MetaX 节点可用以下命令验证：
+
+```bash
+command -v mx-smi
+mx-smi -L
+mx-smi
+bin/lightai-agent collector inspect collectors/gpu/metax
+bin/lightai-server --config lightai-server.toml collector register --dir collectors/gpu/metax
+```
+
+登记后，在该节点的 `[gpu_collectors]` 中将 `metax` 加入 `enabled`，再重启 Agent。
 
 详见 Agent 配置模板中的注释。
 

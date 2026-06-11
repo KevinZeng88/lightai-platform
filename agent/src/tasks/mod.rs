@@ -6,6 +6,7 @@ use tokio::time::{sleep, Duration};
 
 mod cleanup;
 pub(crate) mod docker_backend;
+mod docker_images;
 mod logs;
 pub(crate) mod ollama;
 mod probe;
@@ -21,7 +22,7 @@ use crate::config::Config;
 use crate::gateway_supervisor::{self, GatewayProcessSpec};
 use crate::heartbeat::RuntimeConfig;
 use crate::managed_process;
-use crate::models::{AgentConfig, AgentTaskPollRequest, AgentTaskResultRequest};
+use crate::models::{AgentTaskPollRequest, AgentTaskResultRequest};
 use crate::platform_log::{self, LogPolicy, AGENT_SERVICE_LOG_FILE};
 use crate::state::{self, AgentState};
 pub use cleanup::cleanup_model_file;
@@ -82,7 +83,9 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
             Ok(Some(agent_state)) => {
                 let allowed_model_dirs = runtime_config.read().await.allowed_model_dirs.clone();
                 let snapshot = runtime_config.read().await.clone();
-                let current_config_version = snapshot.config_version;
+                let current_config_version = snapshot
+                    .last_applied_config_version
+                    .unwrap_or(snapshot.config_version);
                 let log_policy = snapshot.log_policy;
                 let managed_store_path =
                     managed_process::store_path_from_state_path(&config.state_path);
@@ -90,36 +93,78 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
                     gateway_supervisor::gateway_state_path_from_agent_state_path(
                         &config.state_path,
                     );
-                match run_once(
-                    &client,
-                    &agent_state.agent_token,
-                    &agent_state,
-                    &allowed_model_dirs,
+                match run_once(RunOnceContext {
+                    client: &client,
+                    token: &agent_state.agent_token,
+                    state: &agent_state,
+                    allowed_model_dirs: &allowed_model_dirs,
                     current_config_version,
-                    Some(&managed_store_path),
-                    Some(&gateway_state_path),
-                    &log_policy,
-                )
+                    managed_store_path: Some(&managed_store_path),
+                    gateway_state_path: Some(&gateway_state_path),
+                    log_policy: &log_policy,
+                })
                 .await
                 {
-                    Ok(next_config) => {
-                        if let Some(next_config) = next_config {
-                            runtime_config
-                                .write()
-                                .await
-                                .apply_server_config(Some(next_config));
-                        }
-                        0
-                    }
+                    Ok(()) => runtime_config.read().await.task_poll_interval_secs,
                     Err(error) => {
-                        tracing::warn!(%error, "agent task long poll failed");
+                        if is_task_poll_unauthorized(&error) {
+                            tracing::warn!(
+                                node_id = %agent_state.node_id,
+                                "task_poll_unauthorized"
+                            );
+                            let _ = platform_log::append(
+                                &runtime_config.read().await.log_policy,
+                                AGENT_SERVICE_LOG_FILE,
+                                "warn",
+                                "Task poll unauthorized, re-registering",
+                            )
+                            .await;
+                            match crate::heartbeat::register(&client, &config).await {
+                                Ok(registered) => {
+                                    if let Err(e) = state::save(
+                                        &config.state_path,
+                                        &AgentState {
+                                            node_id: registered.state.node_id.clone(),
+                                            agent_token: registered.state.agent_token.clone(),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(error = %e, "re_register_save_state_failed");
+                                    }
+                                    tracing::info!(
+                                        node_id = %registered.state.node_id,
+                                        "re_register_success"
+                                    );
+                                    let _ = platform_log::append(
+                                        &runtime_config.read().await.log_policy,
+                                        AGENT_SERVICE_LOG_FILE,
+                                        "info",
+                                        "Agent re-registered successfully after task poll 401",
+                                    )
+                                    .await;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %format!("{e:#}"), "re_register_failed");
+                                    let _ = platform_log::append(
+                                        &runtime_config.read().await.log_policy,
+                                        AGENT_SERVICE_LOG_FILE,
+                                        "error",
+                                        &format!("Re-register failed after task poll 401: {e:#}"),
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            tracing::warn!(error = %format!("{error:#}"), "agent task long poll failed");
+                        }
                         5
                     }
                 }
             }
             Ok(None) => 1,
             Err(error) => {
-                tracing::warn!(%error, "agent state load failed before task poll");
+                tracing::warn!(error = %format!("{error:#}"), "agent state load failed before task poll");
                 5
             }
         };
@@ -129,16 +174,34 @@ pub async fn run(config: Config, runtime_config: Arc<RwLock<RuntimeConfig>>) {
     }
 }
 
-pub async fn run_once(
-    client: &ServerClient,
-    token: &str,
-    state: &AgentState,
-    allowed_model_dirs: &[String],
-    current_config_version: i64,
-    managed_store_path: Option<&Path>,
-    gateway_state_path: Option<&Path>,
-    log_policy: &LogPolicy,
-) -> anyhow::Result<Option<AgentConfig>> {
+fn is_task_poll_unauthorized(error: &anyhow::Error) -> bool {
+    crate::client::error_has_status(error, reqwest::StatusCode::UNAUTHORIZED)
+}
+
+pub struct RunOnceContext<'a> {
+    pub client: &'a ServerClient,
+    pub token: &'a str,
+    pub state: &'a AgentState,
+    pub allowed_model_dirs: &'a [String],
+    pub current_config_version: i64,
+    pub managed_store_path: Option<&'a Path>,
+    pub gateway_state_path: Option<&'a Path>,
+    pub log_policy: &'a LogPolicy,
+}
+
+pub async fn run_once(context: RunOnceContext<'_>) -> anyhow::Result<()> {
+    let poll_started = std::time::Instant::now();
+    let RunOnceContext {
+        client,
+        token,
+        state,
+        allowed_model_dirs,
+        current_config_version,
+        managed_store_path,
+        gateway_state_path,
+        log_policy,
+    } = context;
+
     let response = client
         .poll_task(
             token,
@@ -148,9 +211,16 @@ pub async fn run_once(
             },
         )
         .await?;
-    let next_config = response.agent_config;
+    let task_count = usize::from(response.task.is_some());
+    let poll_duration_ms = poll_started.elapsed().as_millis();
+    tracing::debug!(
+        node_id = %state.node_id,
+        task_count,
+        duration_ms = poll_duration_ms,
+        "task_poll_success"
+    );
     let Some(task) = response.task else {
-        return Ok(next_config);
+        return Ok(());
     };
 
     let _ = platform_log::append(
@@ -160,6 +230,9 @@ pub async fn run_once(
         &format!("Agent starting task task_id={} kind={}", task.id, task.kind),
     )
     .await;
+    let task_started = std::time::Instant::now();
+    let task_id = task.id.clone();
+    let task_type = task.kind.clone();
 
     let (status, result) = match task.kind.as_str() {
         "verify_model_file" => {
@@ -227,6 +300,22 @@ pub async fn run_once(
             };
             (status.to_string(), serde_json::to_value(result)?)
         }
+        "list_docker_images" => match docker_images::list_docker_images(&state.node_id).await {
+            Ok(images) => (
+                "succeeded".to_string(),
+                serde_json::json!({ "images": images }),
+            ),
+            Err(error) => (
+                "failed".to_string(),
+                serde_json::json!({
+                    "images": [],
+                    "message": crate::platform_log::sanitize_summary(
+                        &format!("{error:#}"),
+                        1000,
+                    )
+                }),
+            ),
+        },
         "start_model_instance" => {
             let result = start_model_instance_with_store(&task.payload, managed_store_path).await;
             let status = if result.instance_status == "running" {
@@ -429,18 +518,33 @@ pub async fn run_once(
             }),
         ),
     };
+    if status == "failed" {
+        tracing::error!(
+            task_id = %task_id,
+            task_type = %task_type,
+            error_summary = %platform_log::sanitize_summary(&result.to_string(), 1000),
+            "task_execution_failed"
+        );
+    }
     client
         .report_task_result(
             token,
             &task.id,
             &AgentTaskResultRequest {
                 node_id: state.node_id.clone(),
-                status,
+                status: status.clone(),
                 result,
             },
         )
         .await?;
-    Ok(next_config)
+    tracing::info!(
+        task_id = %task_id,
+        task_type = %task_type,
+        final_status = %status,
+        duration_ms = task_started.elapsed().as_millis(),
+        "task_completed"
+    );
+    Ok(())
 }
 
 fn gateway_spec_from_payload(

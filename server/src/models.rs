@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::platform_log::LogPolicy;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthUser {
@@ -125,8 +125,7 @@ pub struct RegisterRequest {
 pub struct RegisterResponse {
     pub node_id: String,
     pub agent_token: String,
-    pub heartbeat_interval_secs: u64,
-    pub agent_config: AgentConfig,
+    pub runtime_config: RuntimeConfigMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -139,9 +138,11 @@ pub struct HeartbeatRequest {
     pub gpus: Vec<GpuMetrics>,
     #[serde(default)]
     pub collector_errors: Vec<String>,
+    #[serde(default)]
+    pub collector_diagnostics: Vec<String>,
     #[serde(default = "default_collector_status")]
     pub collector_status: String,
-    pub agent_config: Option<AgentConfig>,
+    pub effective_runtime_config: Option<EffectiveRuntimeConfig>,
     #[serde(default)]
     pub managed_instances: Vec<ManagedInstanceReport>,
 }
@@ -164,7 +165,48 @@ pub struct ManagedInstanceReport {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct AgentConfig {
+pub struct RuntimeLoggingConfig {
+    pub level: String,
+    pub max_size_mb: u64,
+    pub retention_days: u64,
+    pub max_files: usize,
+}
+
+impl Default for RuntimeLoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_string(),
+            max_size_mb: 100,
+            retention_days: 14,
+            max_files: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeGpuCollectorsConfig {
+    pub mode: String,
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for RuntimeGpuCollectorsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "explicit".to_string(),
+            enabled: Vec::new(),
+            disabled: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AgentRuntimeConfig {
     pub config_version: i64,
     pub heartbeat_interval_secs: u64,
     pub metrics_sample_interval_secs: u64,
@@ -180,25 +222,26 @@ pub struct AgentConfig {
     pub collector_timeout_secs: u64,
     #[serde(default = "default_collector_max_output_bytes")]
     pub collector_max_output_bytes: usize,
-    #[serde(default, flatten)]
-    pub log_policy: LogPolicy,
+    pub logging: RuntimeLoggingConfig,
+    pub gpu_collectors: RuntimeGpuCollectorsConfig,
     pub last_config_updated_at: Option<i64>,
 }
 
-impl Default for AgentConfig {
+impl Default for AgentRuntimeConfig {
     fn default() -> Self {
         Self {
             config_version: 0,
-            heartbeat_interval_secs: 15,
-            metrics_sample_interval_secs: 15,
-            task_poll_interval_secs: 15,
-            config_refresh_interval_secs: 60,
+            heartbeat_interval_secs: 5,
+            metrics_sample_interval_secs: 10,
+            task_poll_interval_secs: 2,
+            config_refresh_interval_secs: 10,
             command_timeout_secs: 5,
             environment_check_timeout_secs: 5,
             allowed_model_dirs: Vec::new(),
             collector_timeout_secs: default_collector_timeout_secs(),
             collector_max_output_bytes: default_collector_max_output_bytes(),
-            log_policy: LogPolicy::default(),
+            logging: RuntimeLoggingConfig::default(),
+            gpu_collectors: RuntimeGpuCollectorsConfig::default(),
             last_config_updated_at: None,
         }
     }
@@ -213,37 +256,143 @@ fn default_collector_max_output_bytes() -> usize {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct AgentConfigPolicy {
+pub struct RuntimeLoggingConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_size_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_files: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct RuntimeGpuCollectorsConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AgentRuntimeConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub heartbeat_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_poll_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_refresh_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics_sample_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub environment_check_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_model_dirs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collector_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub collector_max_output_bytes: Option<usize>,
-    pub log_dir: Option<String>,
-    pub log_level: Option<String>,
-    pub log_max_file_bytes: Option<u64>,
-    pub log_retention_files: Option<usize>,
-    pub log_retention_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<RuntimeLoggingConfigPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_collectors: Option<RuntimeGpuCollectorsConfigPatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRuntimeConfigUpdate {
+    pub config_version: i64,
+    #[serde(flatten)]
+    pub patch: AgentRuntimeConfigPatch,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_config_updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigMetadata {
+    pub config_version: i64,
+    pub config_updated_at: Option<i64>,
+    pub config_hash: String,
 }
 
 #[derive(Debug, Serialize)]
-pub struct AgentConfigPolicyView {
+pub struct AgentRuntimeConfigFetchResponse {
+    #[serde(flatten)]
+    pub metadata: RuntimeConfigMetadata,
+    pub desired_runtime_config: AgentRuntimeConfigUpdate,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentRuntimeConfigView {
     pub scope: String,
     pub node_id: Option<String>,
     pub version: i64,
     pub updated_at: i64,
-    pub policy: AgentConfigPolicy,
-    pub effective_config: AgentConfig,
+    pub policy: AgentRuntimeConfigPatch,
+    pub desired_runtime_config: AgentRuntimeConfig,
+    pub effective_runtime_config: Option<EffectiveRuntimeConfig>,
+    pub applied_status: String,
+    pub requires_restart_fields: Vec<String>,
+    pub last_apply_error: Option<String>,
+    pub last_reported_at: Option<i64>,
     pub restart_required_fields: Vec<&'static str>,
     pub online_reload_fields: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
-pub struct AgentConfigPoliciesResponse {
-    pub global: AgentConfigPolicyView,
-    pub nodes: Vec<AgentConfigPolicyView>,
+pub struct AgentRuntimeConfigPoliciesResponse {
+    pub global: AgentRuntimeConfigView,
+    pub nodes: Vec<AgentRuntimeConfigView>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EffectiveLoggingConfig {
+    pub level: String,
+    pub max_size_mb: u64,
+    pub retention_days: u64,
+    pub max_files: usize,
+    pub dir: String,
+    pub file: String,
+    pub append: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EffectiveGpuCollectorsConfig {
+    pub root: Option<String>,
+    pub mode: String,
+    pub enabled: Vec<String>,
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub env_keys: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EffectiveRuntimeConfig {
+    pub config_version: i64,
+    pub source: String,
+    pub applied_status: String,
+    #[serde(default)]
+    pub requires_restart_fields: Vec<String>,
+    pub last_apply_error: Option<String>,
+    pub heartbeat_interval_secs: u64,
+    pub task_poll_interval_secs: u64,
+    pub config_refresh_interval_secs: u64,
+    pub metrics_sample_interval_secs: u64,
+    pub command_timeout_secs: u64,
+    pub environment_check_timeout_secs: u64,
+    #[serde(default)]
+    pub allowed_model_dirs: Vec<String>,
+    pub collector_timeout_secs: u64,
+    pub collector_max_output_bytes: usize,
+    pub logging: EffectiveLoggingConfig,
+    pub gpu_collectors: EffectiveGpuCollectorsConfig,
+    pub last_config_updated_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -275,7 +424,8 @@ pub struct GpuMetrics {
 #[derive(Debug, Serialize)]
 pub struct HeartbeatResponse {
     pub status: &'static str,
-    pub agent_config: AgentConfig,
+    #[serde(flatten)]
+    pub runtime_config: RuntimeConfigMetadata,
     #[serde(default)]
     pub collector_registry: Vec<CollectorRegistryEntry>,
 }
@@ -331,8 +481,12 @@ pub struct NodeView {
     pub updated_at: i64,
     pub last_heartbeat_at: Option<i64>,
     pub metrics: Option<NodeMetrics>,
-    pub agent_config: Option<AgentConfig>,
-    pub effective_agent_config: AgentConfig,
+    pub effective_runtime_config: Option<EffectiveRuntimeConfig>,
+    pub desired_runtime_config: AgentRuntimeConfig,
+    pub applied_status: String,
+    pub requires_restart_fields: Vec<String>,
+    pub last_apply_error: Option<String>,
+    pub runtime_config_reported_at: Option<i64>,
     pub config_sync_status: String,
     pub gpus: Vec<GpuView>,
     /// GPU collector status: no_collector_configured,
@@ -343,6 +497,7 @@ pub struct NodeView {
     /// Recent collector errors (truncated summary, one per error type).
     #[serde(default)]
     pub collector_errors: Vec<String>,
+    pub collector_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -469,6 +624,24 @@ pub struct RuntimeEnvironmentListResponse {
     pub runtime_environments: Vec<RuntimeEnvironmentView>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DockerImageView {
+    pub repository: String,
+    pub tag: String,
+    pub image: String,
+    pub image_id: String,
+    pub short_id: String,
+    pub size: String,
+    pub created: String,
+    pub created_since: String,
+    pub dangling: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DockerImageListResponse {
+    pub images: Vec<DockerImageView>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ModelRequest {
     pub name: String,
@@ -547,7 +720,6 @@ pub struct AgentTaskPollRequest {
 #[derive(Debug, Serialize)]
 pub struct AgentTaskPollResponse {
     pub task: Option<AgentTaskView>,
-    pub agent_config: AgentConfig,
 }
 
 #[derive(Debug, Serialize)]

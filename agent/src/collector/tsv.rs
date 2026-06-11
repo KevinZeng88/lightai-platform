@@ -55,6 +55,27 @@ pub struct MetricSample {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ParseDiagnostics {
+    pub status_count: usize,
+    pub device_count: usize,
+    pub metric_count: usize,
+    pub warning_count: usize,
+    pub malformed_rows: usize,
+    pub ignored_rows: usize,
+    pub first_warning: Option<String>,
+}
+
+impl ParseDiagnostics {
+    fn warning(&mut self, message: String) {
+        self.warning_count += 1;
+        self.malformed_rows += 1;
+        if self.first_warning.is_none() {
+            self.first_warning = Some(message);
+        }
+    }
+}
+
 /// Result of parsing discovery output.
 #[derive(Debug)]
 pub struct DiscoveryResult {
@@ -63,6 +84,7 @@ pub struct DiscoveryResult {
     pub vendor: Option<String>,
     pub collector: Option<String>,
     pub devices: Vec<DiscoveryDevice>,
+    pub diagnostics: ParseDiagnostics,
 }
 
 /// Result of parsing metrics output.
@@ -73,6 +95,7 @@ pub struct MetricsResult {
     pub vendor: Option<String>,
     pub collector: Option<String>,
     pub samples: Vec<MetricSample>,
+    pub diagnostics: ParseDiagnostics,
 }
 
 /// Parse discovery TSV output into a [`DiscoveryResult`].
@@ -87,6 +110,7 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
     let mut collector: Option<String> = None;
     let mut devices = Vec::new();
     let mut seen_keys = HashSet::new();
+    let mut diagnostics = ParseDiagnostics::default();
 
     for line in tsv.lines() {
         let line = line.trim_end_matches(['\r', '\n']);
@@ -97,6 +121,7 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
 
         match cols.first().copied() {
             Some("STATUS") => {
+                diagnostics.status_count += 1;
                 if cols.len() != 6 {
                     anyhow::bail!("STATUS row must have 6 columns, got {}", cols.len());
                 }
@@ -113,6 +138,10 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
             }
             Some("DEVICE") => {
                 if cols.len() != 10 {
+                    diagnostics.warning(format!(
+                        "DEVICE row has {} columns (expected 10)",
+                        cols.len()
+                    ));
                     tracing::warn!(
                         "DEVICE row has {} columns (expected 10), skipping",
                         cols.len()
@@ -120,6 +149,10 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
                     continue;
                 }
                 if cols[1] != "1" {
+                    diagnostics.warning(format!(
+                        "unsupported schema_version '{}' in DEVICE row",
+                        cols[1]
+                    ));
                     tracing::warn!(
                         "unsupported schema_version '{}' in DEVICE row, skipping",
                         cols[1]
@@ -128,10 +161,12 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
                 }
                 let device_key = cols[2].trim().to_string();
                 if device_key.is_empty() {
+                    diagnostics.warning("DEVICE row missing device_key".to_string());
                     tracing::warn!("DEVICE row missing device_key, skipping");
                     continue;
                 }
                 if !seen_keys.insert(device_key.clone()) {
+                    diagnostics.warning(format!("duplicate device_key '{device_key}'"));
                     tracing::warn!("duplicate device_key '{}' in discovery output", device_key);
                     continue;
                 }
@@ -145,12 +180,15 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
                     driver_version: empty_to_opt(cols[8]),
                     message: empty_to_opt(cols[9]),
                 });
+                diagnostics.device_count += 1;
             }
             Some("METRIC") => {
+                diagnostics.ignored_rows += 1;
                 // METRIC rows in discovery output are ignored (discovery shouldn't produce them).
                 tracing::debug!("ignoring METRIC row in discovery output");
             }
             Some(unknown) => {
+                diagnostics.warning(format!("unknown TSV record type '{unknown}'"));
                 tracing::warn!("unknown TSV record type '{}', skipping", unknown);
             }
             None => {}
@@ -165,6 +203,7 @@ pub fn parse_discovery(tsv: &str) -> anyhow::Result<DiscoveryResult> {
         vendor,
         collector,
         devices,
+        diagnostics,
     })
 }
 
@@ -176,6 +215,7 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
     let mut collector: Option<String> = None;
     let mut samples = Vec::new();
     let mut seen_keys = HashSet::new();
+    let mut diagnostics = ParseDiagnostics::default();
 
     for line in tsv.lines() {
         let line = line.trim_end_matches(['\r', '\n']);
@@ -186,6 +226,7 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
 
         match cols.first().copied() {
             Some("STATUS") => {
+                diagnostics.status_count += 1;
                 if cols.len() != 6 {
                     anyhow::bail!("STATUS row must have 6 columns, got {}", cols.len());
                 }
@@ -201,10 +242,15 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
                 status_message = empty_to_opt(cols[5]);
             }
             Some("DEVICE") => {
+                diagnostics.ignored_rows += 1;
                 tracing::debug!("ignoring DEVICE row in metrics output");
             }
             Some("METRIC") => {
                 if cols.len() != 12 {
+                    diagnostics.warning(format!(
+                        "METRIC row has {} columns (expected 12)",
+                        cols.len()
+                    ));
                     tracing::warn!(
                         "METRIC row has {} columns (expected 12), skipping",
                         cols.len()
@@ -212,6 +258,10 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
                     continue;
                 }
                 if cols[1] != "1" {
+                    diagnostics.warning(format!(
+                        "unsupported schema_version '{}' in METRIC row",
+                        cols[1]
+                    ));
                     tracing::warn!(
                         "unsupported schema_version '{}' in METRIC row, skipping",
                         cols[1]
@@ -220,15 +270,20 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
                 }
                 let device_key = cols[2].trim().to_string();
                 if device_key.is_empty() {
+                    diagnostics.warning("METRIC row missing device_key".to_string());
                     tracing::warn!("METRIC row missing device_key, skipping");
                     continue;
                 }
                 if !seen_keys.insert(device_key.clone()) {
+                    diagnostics.warning(format!("duplicate device_key '{device_key}'"));
                     tracing::warn!("duplicate device_key '{}' in metrics output", device_key);
                     continue;
                 }
                 let health_status = cols[10].trim().to_string();
                 if health_status.is_empty() {
+                    diagnostics.warning(format!(
+                        "METRIC row missing health_status for device_key '{device_key}'"
+                    ));
                     tracing::warn!(
                         "METRIC row missing health_status for device_key '{}', skipping",
                         device_key
@@ -247,8 +302,10 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
                     health_status,
                     message: empty_to_opt(cols[11]),
                 });
+                diagnostics.metric_count += 1;
             }
             Some(unknown) => {
+                diagnostics.warning(format!("unknown TSV record type '{unknown}'"));
                 tracing::warn!("unknown TSV record type '{}', skipping", unknown);
             }
             None => {}
@@ -263,6 +320,7 @@ pub fn parse_metrics(tsv: &str) -> anyhow::Result<MetricsResult> {
         vendor,
         collector,
         samples,
+        diagnostics,
     })
 }
 
@@ -391,9 +449,27 @@ mod tests {
             result.devices[0].pci_bus_id,
             Some("0000:3B:00.0".to_string())
         );
+        assert_eq!(result.diagnostics.status_count, 1);
+        assert_eq!(result.diagnostics.device_count, 1);
+        assert_eq!(result.diagnostics.malformed_rows, 0);
         assert_eq!(
             result.devices[0].driver_version,
             Some("535.129.03".to_string())
+        );
+    }
+
+    #[test]
+    fn discovery_diagnostics_count_malformed_device_rows() {
+        let result = parse_discovery(&ts(
+            "STATUS\\t1\\tok\\tmetax\\tmetax\\t\\nDEVICE\\t1\\ttoo-few\\n",
+        ))
+        .unwrap();
+        assert_eq!(result.devices.len(), 0);
+        assert_eq!(result.diagnostics.device_count, 0);
+        assert_eq!(result.diagnostics.malformed_rows, 1);
+        assert_eq!(
+            result.diagnostics.first_warning.as_deref(),
+            Some("DEVICE row has 3 columns (expected 10)")
         );
     }
 

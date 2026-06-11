@@ -7,6 +7,45 @@ use tower::ServiceExt;
 
 mod common;
 
+fn effective_runtime_config_json(
+    heartbeat_interval_secs: u64,
+    metrics_sample_interval_secs: u64,
+) -> Value {
+    json!({
+        "config_version": 1,
+        "source": "local",
+        "applied_status": "local",
+        "requires_restart_fields": [],
+        "last_apply_error": null,
+        "heartbeat_interval_secs": heartbeat_interval_secs,
+        "metrics_sample_interval_secs": metrics_sample_interval_secs,
+        "task_poll_interval_secs": 15,
+        "config_refresh_interval_secs": 60,
+        "command_timeout_secs": 5,
+        "environment_check_timeout_secs": 5,
+        "allowed_model_dirs": [],
+        "collector_timeout_secs": 5,
+        "collector_max_output_bytes": 1048576,
+        "logging": {
+            "level": "info",
+            "max_size_mb": 100,
+            "retention_days": 14,
+            "max_files": 20,
+            "dir": "./logs",
+            "file": "lightai-agent.log",
+            "append": true
+        },
+        "gpu_collectors": {
+            "root": "./collectors/gpu",
+            "mode": "explicit",
+            "enabled": [],
+            "disabled": [],
+            "env_keys": {}
+        },
+        "last_config_updated_at": null
+    })
+}
+
 async fn test_app() -> (sqlx::SqlitePool, axum::Router) {
     let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
     db::migrate(&pool).await.unwrap();
@@ -81,6 +120,7 @@ async fn cp_request(
 
 async fn register_node(app: axum::Router) -> Value {
     let response = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -106,6 +146,23 @@ async fn register_node(app: axum::Router) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+async fn fetch_runtime_config(app: axum::Router, node_id: &str, token: &str) -> Value {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/agent/runtime-config/{node_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[tokio::test]
 async fn register_returns_node_id_and_stores_only_token_hash() {
     let (pool, app) = test_app().await;
@@ -115,7 +172,9 @@ async fn register_returns_node_id_and_stores_only_token_hash() {
     let token = json["agent_token"].as_str().unwrap();
     assert!(!node_id.is_empty());
     assert!(token.len() >= 32);
-    assert_eq!(json["heartbeat_interval_secs"], 15);
+    assert!(json.get("heartbeat_interval_secs").is_none());
+    assert_eq!(json["runtime_config"]["config_version"], 1);
+    assert!(json["runtime_config"]["config_hash"].as_str().is_some());
 
     let row = sqlx::query("SELECT token_hash, token_prefix FROM nodes WHERE id = ?")
         .bind(node_id)
@@ -130,15 +189,74 @@ async fn register_returns_node_id_and_stores_only_token_hash() {
 }
 
 #[tokio::test]
+async fn agent_runtime_update_only_contains_explicit_policy_fields() {
+    let (_pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, _) = cp_request(
+        app.clone(),
+        "PATCH",
+        "/api/config/agent/global",
+        Some(json!({
+            "heartbeat_interval_secs": 30,
+            "logging": {"level": "debug"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, node_view) =
+        cp_request(app, "GET", &format!("/api/nodes/{node_id}/config"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(node_view["policy"], json!({}));
+
+    let update = lightai_server::repository::desired_runtime_config_update(&_pool, node_id)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(update).unwrap();
+    assert_eq!(json["heartbeat_interval_secs"], 30);
+    assert_eq!(json["logging"], json!({"level": "debug"}));
+    assert!(json.get("task_poll_interval_secs").is_none());
+    assert!(json.get("gpu_collectors").is_none());
+}
+
+#[tokio::test]
+async fn explicit_empty_gpu_list_is_preserved_in_agent_runtime_update() {
+    let (pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, _) = cp_request(
+        app,
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({"gpu_collectors": {"enabled": []}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let update = lightai_server::repository::desired_runtime_config_update(&pool, node_id)
+        .await
+        .unwrap();
+    let json = serde_json::to_value(update).unwrap();
+    assert_eq!(json["gpu_collectors"]["enabled"], json!([]));
+    assert!(json["gpu_collectors"].get("disabled").is_none());
+}
+
+#[tokio::test]
 async fn agent_config_policy_supports_global_defaults_and_node_override() {
     let (_pool, app) = test_app().await;
     let registered = register_node(app.clone()).await;
     let node_id = registered["node_id"].as_str().unwrap();
     let token = registered["agent_token"].as_str().unwrap();
+    let initial_version = registered["runtime_config"]["config_version"]
+        .as_i64()
+        .unwrap();
 
     let (status, _) = cp_request(
         app.clone(),
-        "PUT",
+        "PATCH",
         "/api/config/agent/global",
         Some(json!({
             "heartbeat_interval_secs": 20,
@@ -155,7 +273,7 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
 
     let (status, _) = cp_request(
         app.clone(),
-        "PUT",
+        "PATCH",
         &format!("/api/nodes/{node_id}/config"),
         Some(json!({
             "metrics_sample_interval_secs": 5,
@@ -181,17 +299,7 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
                         "gpus": [],
                         "collector_errors": [],
                         "collector_status": "no_collector_configured",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5,
-                            "allowed_model_dirs": [],
-                            "collector_timeout_secs": 5,
-                            "collector_max_output_bytes": 1048576,
-                            "last_config_updated_at": null
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -202,26 +310,128 @@ async fn agent_config_policy_supports_global_defaults_and_node_override() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
+    let runtime_config = fetch_runtime_config(app.clone(), node_id, token).await;
     assert_eq!(
-        heartbeat_json["agent_config"]["heartbeat_interval_secs"],
+        runtime_config["desired_runtime_config"]["heartbeat_interval_secs"],
         20
     );
     assert_eq!(
-        heartbeat_json["agent_config"]["metrics_sample_interval_secs"],
+        runtime_config["desired_runtime_config"]["metrics_sample_interval_secs"],
         5
     );
     assert_eq!(
-        heartbeat_json["agent_config"]["allowed_model_dirs"][1],
+        runtime_config["desired_runtime_config"]["allowed_model_dirs"][1],
         "/mnt/models"
     );
+    assert_eq!(
+        heartbeat_json["config_version"],
+        runtime_config["config_version"]
+    );
+    assert_eq!(heartbeat_json["config_hash"], runtime_config["config_hash"]);
+    assert!(runtime_config["config_version"].as_i64().unwrap() > initial_version);
 
     let (_, nodes_json) = cp_request(app, "GET", "/api/nodes", None).await;
     let node = &nodes_json["nodes"][0];
     assert_eq!(
-        node["effective_agent_config"]["metrics_sample_interval_secs"],
+        node["desired_runtime_config"]["metrics_sample_interval_secs"],
         5
     );
     assert_eq!(node["config_sync_status"], "out_of_sync");
+}
+
+#[tokio::test]
+async fn web_config_masks_env_values_but_agent_receives_saved_values() {
+    let (pool, app) = test_app().await;
+    let registered = register_node(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+    let token = registered["agent_token"].as_str().unwrap();
+
+    let (status, response) = cp_request(
+        app.clone(),
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({
+            "gpu_collectors": {
+                "env": {
+                    "metax": {
+                        "MX_SMI": "/opt/maca/bin/mx-smi"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response["policy"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        ""
+    );
+    assert_eq!(
+        response["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        ""
+    );
+    assert!(!response.to_string().contains("/opt/maca/bin/mx-smi"));
+
+    let (status, _) = cp_request(
+        app.clone(),
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(json!({
+            "gpu_collectors": {
+                "env": {
+                    "metax": {
+                        "MX_SMI": ""
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stored: String = sqlx::query_scalar(
+        "SELECT policy_json FROM agent_config_policies WHERE scope = 'node' AND node_id = ?",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored.contains("/opt/maca/bin/mx-smi"));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/agent/heartbeat")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "node_id": node_id,
+                        "sampled_at": 1_700_000_000i64,
+                        "metrics": {},
+                        "gpus": [],
+                        "collector_errors": [],
+                        "collector_diagnostics": [],
+                        "collector_status": "collector_ok_no_devices",
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let heartbeat_json: Value = serde_json::from_slice(&body).unwrap();
+    let runtime_config = fetch_runtime_config(app, node_id, token).await;
+    assert_eq!(
+        runtime_config["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+        "/opt/maca/bin/mx-smi"
+    );
+    assert_eq!(heartbeat_json["config_hash"], runtime_config["config_hash"]);
 }
 
 #[tokio::test]
@@ -264,15 +474,9 @@ async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
                             "collector": "nvidia-wsl"
                         }],
                         "collector_errors": [],
+                        "collector_diagnostics": ["nvidia-wsl: nvidia-smi not executable"],
                         "collector_status": "collector_ok_devices_found",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5,
-                            "last_config_updated_at": null
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -299,6 +503,23 @@ async fn heartbeat_updates_latest_status_and_inserts_metric_samples() {
     assert_eq!(node["gpus"].as_array().unwrap().len(), 1);
     assert_eq!(node["gpus"][0]["gpu_key"], "nvidia:GPU-test");
     assert_eq!(node["gpus"][0]["name"], "A100");
+    assert_eq!(node["collector_errors"], json!([]));
+    assert_eq!(
+        node["collector_diagnostics"],
+        json!(["nvidia-wsl: nvidia-smi not executable"])
+    );
+    assert_eq!(
+        node["effective_runtime_config"]["heartbeat_interval_secs"],
+        15
+    );
+
+    let legacy_heartbeat: Option<i64> =
+        sqlx::query_scalar("SELECT heartbeat_interval_secs FROM node_status WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(legacy_heartbeat, None);
 
     let (_, metrics_resp) = cp_request(
         app.clone(),
@@ -403,13 +624,7 @@ async fn heartbeat_rejects_invalid_token() {
                         "gpus": [],
                         "collector_errors": [],
                         "collector_status": "no_collector_configured",
-                        "agent_config": {
-                            "config_version": 1,
-                            "heartbeat_interval_secs": 15,
-                            "metrics_sample_interval_secs": 15,
-                            "command_timeout_secs": 5,
-                            "environment_check_timeout_secs": 5
-                        }
+                        "effective_runtime_config": effective_runtime_config_json(15, 15)
                     })
                     .to_string(),
                 ))
@@ -548,6 +763,13 @@ async fn collector_registry_repeat_init_idempotent() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+    let runtime_columns = sqlx::query("PRAGMA table_info(node_runtime_config_status)")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(runtime_columns
+        .iter()
+        .any(|row| row.get::<String, _>("name") == "collector_diagnostics_json"));
 }
 
 #[tokio::test]
@@ -589,13 +811,7 @@ async fn collector_registry_heartbeat_includes_registry() {
         "gpus": [],
         "collector_errors": [],
         "collector_status": "no_collector_configured",
-        "agent_config": {
-            "config_version": 1,
-            "heartbeat_interval_secs": 15,
-            "metrics_sample_interval_secs": 30,
-            "command_timeout_secs": 5,
-            "environment_check_timeout_secs": 5
-        }
+        "effective_runtime_config": effective_runtime_config_json(15, 30)
     });
 
     let response = app

@@ -19,7 +19,7 @@ use tokio::time::Duration;
 
 use super::process_logs::sanitize_log;
 use super::result::{instance_failure, instance_failure_with_details, ModelInstanceTaskResult};
-use crate::platform_log::{self, LogPolicy, AGENT_SERVICE_LOG_FILE};
+use crate::platform_log::{self, AGENT_SERVICE_LOG_FILE};
 
 const OLLAMA_API_TIMEOUT_SECS: u64 = 10;
 const OLLAMA_START_TIMEOUT_SECS: u64 = 30;
@@ -249,7 +249,7 @@ async fn ensure_daemon(
                 .insert(runtime_env_id.to_string(), handle);
 
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "info",
                 &format!(
@@ -539,7 +539,7 @@ pub(crate) async fn stop_ollama_instance(payload: &serde_json::Value) -> ModelIn
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "warn",
                 &format!("ollama unload returned {} for {model_name}", resp.status()),

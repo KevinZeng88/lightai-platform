@@ -50,22 +50,23 @@
         <el-form label-width="170px" class="config-form">
           <PolicyFields v-model="nodeForm" :allow-inherit="true" />
           <el-form-item>
-            <el-button v-if="role === 'admin'" type="primary" :loading="savingNode" @click="saveNode">保存节点覆盖</el-button>
+          <el-button v-if="role === 'admin' || role === 'operator'" type="primary" :loading="savingNode" @click="saveNode">保存节点覆盖</el-button>
             <span class="muted">留空表示继承全局默认；保存后 Agent 会通过主动控制通道获取最新有效配置。</span>
           </el-form-item>
         </el-form>
 
         <h4>最终生效配置 · {{ selectedNode.name }}</h4>
         <div class="detail-grid">
-          <div><span class="muted">同步状态</span><p>{{ syncLabel(selectedNode.config_sync_status) }}</p></div>
-          <div><span class="muted">生效版本</span><p>{{ selectedNode.effective_agent_config.config_version }}</p></div>
-          <div><span class="muted">Agent 上报版本</span><p>{{ selectedNode.agent_config?.config_version ?? '-' }}</p></div>
-          <div><span class="muted">心跳 / 采样</span><p>{{ selectedNode.effective_agent_config.heartbeat_interval_secs }}s / {{ selectedNode.effective_agent_config.metrics_sample_interval_secs }}s</p></div>
-          <div><span class="muted">命令 / 环境检查</span><p>{{ selectedNode.effective_agent_config.command_timeout_secs }}s / {{ selectedNode.effective_agent_config.environment_check_timeout_secs }}s</p></div>
-          <div class="wide-detail"><span class="muted">Allowed dirs</span><p>{{ selectedNode.effective_agent_config.allowed_model_dirs.join(', ') || '未配置' }}</p></div>
-          <div><span class="muted">日志级别</span><p>{{ selectedNode.effective_agent_config.log_level }}</p></div>
-          <div class="wide-detail"><span class="muted">日志目录</span><p>{{ selectedNode.effective_agent_config.log_dir }}</p></div>
-          <div><span class="muted">日志轮转</span><p>{{ selectedNode.effective_agent_config.log_max_file_bytes }} bytes / {{ selectedNode.effective_agent_config.log_retention_files }} 个 / {{ selectedNode.effective_agent_config.log_retention_days }} 天</p></div>
+          <div><span class="muted">同步状态</span><p>{{ syncLabel(selectedNode.config_sync_status) }} / {{ selectedNode.applied_status }}</p></div>
+          <div><span class="muted">期望版本</span><p>{{ selectedNode.desired_runtime_config.config_version }}</p></div>
+          <div><span class="muted">Agent 上报版本</span><p>{{ selectedNode.effective_runtime_config?.config_version ?? '-' }}</p></div>
+          <div><span class="muted">心跳 / 任务拉取</span><p>{{ selectedNode.desired_runtime_config.heartbeat_interval_secs }}s / {{ selectedNode.desired_runtime_config.task_poll_interval_secs }}s</p></div>
+          <div><span class="muted">配置刷新 / 采样</span><p>{{ selectedNode.desired_runtime_config.config_refresh_interval_secs }}s / {{ selectedNode.desired_runtime_config.metrics_sample_interval_secs }}s</p></div>
+          <div><span class="muted">日志级别</span><p>{{ selectedNode.desired_runtime_config.logging.level }}</p></div>
+          <div><span class="muted">日志轮转</span><p>{{ selectedNode.desired_runtime_config.logging.max_size_mb }} MB / {{ selectedNode.desired_runtime_config.logging.max_files }} 个 / {{ selectedNode.desired_runtime_config.logging.retention_days }} 天</p></div>
+          <div class="wide-detail"><span class="muted">GPU collectors</span><p>{{ selectedNode.desired_runtime_config.gpu_collectors.mode }} · enabled={{ selectedNode.desired_runtime_config.gpu_collectors.enabled.join(', ') || '-' }} · disabled={{ selectedNode.desired_runtime_config.gpu_collectors.disabled.join(', ') || '-' }}</p></div>
+          <div class="wide-detail"><span class="muted">Requires restart</span><p>{{ selectedNode.requires_restart_fields.join(', ') || '无' }}</p></div>
+          <div class="wide-detail"><span class="muted">最近错误</span><p>{{ selectedNode.last_apply_error || '无' }}</p></div>
         </div>
       </template>
     </el-collapse-item>
@@ -177,7 +178,8 @@ import {
   updateNodeAgentConfigPolicy
 } from '../api'
 import type { SecurityStatus } from '../api'
-import type { AgentConfigPoliciesResponse, AgentConfigPolicy, NodeStatus } from '../types'
+import type { AgentRuntimeConfigPoliciesResponse, AgentRuntimeConfigPatch, NodeStatus } from '../types'
+import { normalizeRuntimePolicy } from '../utils/runtimePolicy'
 import CollectorRegistryPanel from './CollectorRegistryPanel.vue'
 
 const props = defineProps<{ role: string }>()
@@ -193,20 +195,7 @@ const roleDescriptions = [
   { role: '只读 viewer', desc: '只读查看节点、GPU、模型、Runtime、实例、日志和配置摘要，不执行写操作。' },
 ]
 
-const emptyPolicy = (): AgentConfigPolicy => ({
-  heartbeat_interval_secs: null,
-  metrics_sample_interval_secs: null,
-  command_timeout_secs: null,
-  environment_check_timeout_secs: null,
-  allowed_model_dirs: null,
-  collector_timeout_secs: null,
-  collector_max_output_bytes: null,
-  log_dir: null,
-  log_level: null,
-  log_max_file_bytes: null,
-  log_retention_files: null,
-  log_retention_days: null
-})
+const emptyPolicy = (): AgentRuntimeConfigPatch => ({})
 
 const PolicyFields = defineComponent({
   props: {
@@ -215,13 +204,17 @@ const PolicyFields = defineComponent({
   },
   emits: ['update:modelValue'],
   setup(props, { emit }) {
-    function update(key: keyof AgentConfigPolicy, value: unknown) {
-      emit('update:modelValue', { ...(props.modelValue as AgentConfigPolicy), [key]: value })
+    function update(key: keyof AgentRuntimeConfigPatch, value: unknown) {
+      emit('update:modelValue', { ...(props.modelValue as AgentRuntimeConfigPatch), [key]: value })
     }
-    function numberField(label: string, key: keyof AgentConfigPolicy) {
+    function updateSection(section: 'logging' | 'gpu_collectors', key: string, value: unknown) {
+      const policy = props.modelValue as AgentRuntimeConfigPatch
+      update(section, { ...(policy[section] ?? {}), [key]: value })
+    }
+    function numberField(label: string, key: keyof AgentRuntimeConfigPatch) {
       return h(ElFormItem, { label }, () =>
         h(ElInputNumber, {
-          modelValue: (props.modelValue as AgentConfigPolicy)[key] as number | null,
+          modelValue: (props.modelValue as AgentRuntimeConfigPatch)[key] as number | null,
           min: 1,
           controlsPosition: 'right',
           placeholder: props.allowInherit ? '继承' : '填写默认值',
@@ -231,12 +224,14 @@ const PolicyFields = defineComponent({
     }
     return () => [
       numberField('心跳间隔（秒）', 'heartbeat_interval_secs'),
+      numberField('任务拉取间隔（秒）', 'task_poll_interval_secs'),
+      numberField('配置刷新间隔（秒）', 'config_refresh_interval_secs'),
       numberField('指标采样间隔（秒）', 'metrics_sample_interval_secs'),
       numberField('命令超时（秒）', 'command_timeout_secs'),
       numberField('环境检查超时（秒）', 'environment_check_timeout_secs'),
       h(ElFormItem, { label: 'Allowed dirs' }, () =>
         h(ElInput, {
-          modelValue: ((props.modelValue as AgentConfigPolicy).allowed_model_dirs ?? []).join('\n'),
+          modelValue: ((props.modelValue as AgentRuntimeConfigPatch).allowed_model_dirs ?? []).join('\n'),
           type: 'textarea',
           rows: 3,
           placeholder: props.allowInherit ? '每行一个绝对路径；留空表示继承' : '每行一个绝对路径',
@@ -252,23 +247,48 @@ const PolicyFields = defineComponent({
       ),
       numberField('采集器超时（秒）', 'collector_timeout_secs'),
       numberField('采集器输出上限', 'collector_max_output_bytes'),
-      h(ElFormItem, { label: '日志目录' }, () =>
-        h(ElInput, {
-          modelValue: (props.modelValue as AgentConfigPolicy).log_dir ?? '',
-          placeholder: props.allowInherit ? '默认 logs；留空继承' : '默认 logs',
-          onInput: (value: string) => update('log_dir', value.trim() || null)
-        })
-      ),
       h(ElFormItem, { label: '日志级别' }, () =>
         h(ElInput, {
-          modelValue: (props.modelValue as AgentConfigPolicy).log_level ?? '',
-          placeholder: 'error / warn / info / debug / trace',
-          onInput: (value: string) => update('log_level', value.trim() || null)
+          modelValue: (props.modelValue as AgentRuntimeConfigPatch).logging?.level ?? '',
+          placeholder: 'error / warn / info / debug',
+          onInput: (value: string) => updateSection('logging', 'level', value.trim() || null)
         })
       ),
-      numberField('日志文件上限（字节）', 'log_max_file_bytes'),
-      numberField('日志保留文件数', 'log_retention_files'),
-      numberField('日志保留天数', 'log_retention_days')
+      h(ElFormItem, { label: 'GPU 模式' }, () =>
+        h(ElInput, {
+          modelValue: (props.modelValue as AgentRuntimeConfigPatch).gpu_collectors?.mode ?? '',
+          placeholder: 'explicit / auto',
+          onInput: (value: string) => updateSection('gpu_collectors', 'mode', value.trim() || null)
+        })
+      ),
+      ...(['max_size_mb', 'retention_days', 'max_files'] as const).map((key) =>
+        h(ElFormItem, { label: `日志 ${key}` }, () =>
+          h(ElInputNumber, {
+            modelValue: (props.modelValue as AgentRuntimeConfigPatch).logging?.[key] ?? null,
+            min: 1,
+            onChange: (value: number | undefined) => updateSection('logging', key, value ?? null)
+          })
+        )
+      ),
+      ...(['enabled', 'disabled'] as const).map((key) =>
+        h(ElFormItem, { label: `Collectors ${key}` }, () =>
+          h(ElInput, {
+            modelValue: ((props.modelValue as AgentRuntimeConfigPatch).gpu_collectors?.[key] ?? []).join(','),
+            placeholder: 'metax,nvidia-wsl',
+            onInput: (value: string) => updateSection('gpu_collectors', key, value.split(',').map((item) => item.trim()).filter(Boolean))
+          })
+        )
+      ),
+      h(ElFormItem, { label: 'Collector env JSON' }, () =>
+        h(ElInput, {
+          modelValue: JSON.stringify((props.modelValue as AgentRuntimeConfigPatch).gpu_collectors?.env ?? {}, null, 2),
+          type: 'textarea',
+          rows: 4,
+          onChange: (value: string) => {
+            try { updateSection('gpu_collectors', 'env', JSON.parse(value || '{}')) } catch { ElMessage.error('Collector env 必须是合法 JSON') }
+          }
+        })
+      )
     ]
   }
 })
@@ -276,10 +296,10 @@ const PolicyFields = defineComponent({
 // ── State ──
 
 const nodes = ref<NodeStatus[]>([])
-const policies = ref<AgentConfigPoliciesResponse>()
+const policies = ref<AgentRuntimeConfigPoliciesResponse>()
 const selectedNodeId = ref('')
-const globalForm = ref<AgentConfigPolicy>(emptyPolicy())
-const nodeForm = ref<AgentConfigPolicy>(emptyPolicy())
+const globalForm = ref<AgentRuntimeConfigPatch>(emptyPolicy())
+const nodeForm = ref<AgentRuntimeConfigPatch>(emptyPolicy())
 
 // Per-section loading/error
 const loading = ref(false)
@@ -307,7 +327,7 @@ async function loadPolicy() {
   try {
     const nextPolicies = await fetchAgentConfigPolicies()
     policies.value = nextPolicies
-    globalForm.value = policyFromConfig(nextPolicies.global.effective_config)
+    globalForm.value = structuredClone(nextPolicies.global.policy)
     ElMessage.success('策略已刷新')
   } catch (err) {
     policyError.value = err instanceof Error ? err.message : '加载策略失败'
@@ -381,7 +401,7 @@ async function loadData() {
     const [nextNodes, nextPolicies] = await Promise.all([fetchNodes(), fetchAgentConfigPolicies()])
     nodes.value = nextNodes
     policies.value = nextPolicies
-    globalForm.value = policyFromConfig(nextPolicies.global.effective_config)
+    globalForm.value = structuredClone(nextPolicies.global.policy)
     if (!selectedNodeId.value) selectedNodeId.value = nextNodes[0]?.id ?? ''
     syncNodeForm()
   } catch (err) {
@@ -401,7 +421,7 @@ function syncNodeForm() {
 async function saveGlobal() {
   savingGlobal.value = true
   try {
-    await updateGlobalAgentConfigPolicy(normalizePolicy(globalForm.value))
+    await updateGlobalAgentConfigPolicy(normalizeRuntimePolicy(globalForm.value))
     ElMessage.success('全局策略已保存')
     await loadPolicy()
   } catch (err) {
@@ -415,7 +435,7 @@ async function saveNode() {
   if (!selectedNodeId.value) return
   savingNode.value = true
   try {
-    await updateNodeAgentConfigPolicy(selectedNodeId.value, normalizePolicy(nodeForm.value))
+    await updateNodeAgentConfigPolicy(selectedNodeId.value, normalizeRuntimePolicy(nodeForm.value))
     ElMessage.success('节点覆盖策略已保存')
     await loadNodePolicy()
   } catch (err) {
@@ -426,32 +446,6 @@ async function saveNode() {
 }
 
 // ── Helpers ──
-
-function policyFromConfig(config: NodeStatus['effective_agent_config']): AgentConfigPolicy {
-  return {
-    heartbeat_interval_secs: config.heartbeat_interval_secs,
-    metrics_sample_interval_secs: config.metrics_sample_interval_secs,
-    command_timeout_secs: config.command_timeout_secs,
-    environment_check_timeout_secs: config.environment_check_timeout_secs,
-    allowed_model_dirs: config.allowed_model_dirs,
-    collector_timeout_secs: config.collector_timeout_secs,
-    collector_max_output_bytes: config.collector_max_output_bytes,
-    log_dir: config.log_dir,
-    log_level: config.log_level,
-    log_max_file_bytes: config.log_max_file_bytes,
-    log_retention_files: config.log_retention_files,
-    log_retention_days: config.log_retention_days
-  }
-}
-
-function normalizePolicy(policy: AgentConfigPolicy) {
-  return Object.fromEntries(
-    Object.entries(policy).filter(([, value]) => {
-      if (Array.isArray(value)) return value.length > 0
-      return value !== null && value !== ''
-    })
-  )
-}
 
 function syncLabel(status: string) {
   if (status === 'synced') return '已同步'

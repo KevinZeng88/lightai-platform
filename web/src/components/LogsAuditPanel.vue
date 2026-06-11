@@ -20,14 +20,17 @@
       <el-card shadow="never" class="section-card">
         <template #header>Server 日志策略</template>
         <el-alert
-          title="Server 日志策略保存后立即用于平台日志写入和日志读取；Agent 日志策略请在“配置”页按全局或节点覆盖下发。"
+          title="Server 主日志目录和文件名由 TOML [logging].dir/file 管理；此处只调整级别和轮转策略。Agent 日志策略请在“配置”页按全局或节点覆盖下发。"
           type="info"
           show-icon
           class="alert"
         />
         <el-form label-width="150px" class="config-form">
           <el-form-item label="日志目录">
-            <el-input v-model="serverLogPolicy.log_dir" />
+            <el-input v-model="serverLogPolicy.log_dir" disabled />
+          </el-form-item>
+          <el-form-item label="日志文件">
+            <el-input v-model="serverLogPolicy.log_file" disabled />
           </el-form-item>
           <el-form-item label="日志级别">
             <el-select v-model="serverLogPolicy.log_level">
@@ -87,6 +90,7 @@
           <el-button :loading="loadingLog" type="primary" @click="loadLogs">读取日志</el-button>
         </el-form-item>
       </el-form>
+      <el-alert v-if="logMessage" :title="logMessage" type="info" :closable="false" class="alert" />
       <pre class="log-box">{{ logContent || '暂无日志' }}</pre>
     </el-tab-pane>
 
@@ -153,10 +157,12 @@ const selectedNodeId = ref('')
 const selectedInstanceId = ref('')
 const maxBytes = ref(65536)
 const logContent = ref('')
+const logMessage = ref('')
 const auditEvents = ref<AuditEvent[]>([])
 const auditFilters = ref({ operation_type: '', target_type: '', result: '' })
 const serverLogPolicy = ref<LogPolicy>({
   log_dir: 'logs',
+  log_file: 'lightai-server.log',
   log_level: 'info',
   log_max_file_bytes: 10485760,
   log_retention_files: 5,
@@ -211,8 +217,10 @@ async function loadLogs() {
       max_bytes: maxBytes.value
     })
     logContent.value = payload.content
+    logMessage.value = payload.message ?? ''
   } catch (err) {
     logContent.value = err instanceof Error ? err.message : '日志读取失败'
+    logMessage.value = ''
   } finally {
     loadingLog.value = false
   }

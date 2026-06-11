@@ -6,8 +6,6 @@ use tokio::time::{timeout, Duration, Instant};
 
 use crate::domain::DomainError;
 use crate::models::{AgentTaskPollResponse, AgentTaskResultRequest, AgentTaskView};
-use crate::repository;
-
 const AGENT_TASK_LEASE_SECS: i64 = 30;
 const AGENT_TASK_QUEUE_TIMEOUT_SECS: i64 = 300;
 const AGENT_TASK_LONG_POLL_SECS: u64 = 25;
@@ -24,7 +22,7 @@ pub fn notify_agent_tasks() {
 pub async fn poll_agent_task(
     pool: &SqlitePool,
     node_id: &str,
-    current_config_version: Option<i64>,
+    _current_config_version: Option<i64>,
 ) -> Result<AgentTaskPollResponse, DomainError> {
     let deadline = Instant::now() + Duration::from_secs(AGENT_TASK_LONG_POLL_SECS);
     let row = loop {
@@ -33,27 +31,14 @@ pub async fn poll_agent_task(
             break row;
         }
         if Instant::now() >= deadline {
-            return Ok(AgentTaskPollResponse {
-                task: None,
-                agent_config: repository::effective_agent_config(pool, node_id).await?,
-            });
+            return Ok(AgentTaskPollResponse { task: None });
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait = remaining.min(Duration::from_secs(AGENT_TASK_LONG_POLL_SECS));
-        if timeout(wait, task_notify().notified()).await.is_ok() {
-            let effective_config = repository::effective_agent_config(pool, node_id).await?;
-            if next_queued_agent_task(pool, node_id).await?.is_none()
-                && current_config_version
-                    .is_some_and(|version| version != effective_config.config_version)
-            {
-                return Ok(AgentTaskPollResponse {
-                    task: None,
-                    agent_config: effective_config,
-                });
-            }
-        }
+        let _ = timeout(wait, task_notify().notified()).await;
     };
     let task_id: String = row.get("id");
+    let task_kind: String = row.get("kind");
     let now = crate::util::now_unix_secs();
     let lease_until = now + AGENT_TASK_LEASE_SECS;
     sqlx::query(
@@ -70,6 +55,14 @@ pub async fn poll_agent_task(
     .bind(&task_id)
     .execute(pool)
     .await?;
+
+    tracing::info!(
+        task_id = %task_id,
+        node_id = %node_id,
+        kind = %task_kind,
+        lease_until,
+        "agent_task_leased"
+    );
     if row.get::<String, _>("kind") == "verify_model_file" {
         if let Ok(payload) =
             serde_json::from_str::<serde_json::Value>(&row.get::<String, _>("payload_json"))
@@ -108,7 +101,6 @@ pub async fn poll_agent_task(
         .await?;
     Ok(AgentTaskPollResponse {
         task: Some(agent_task_from_row(row)?),
-        agent_config: repository::effective_agent_config(pool, node_id).await?,
     })
 }
 
@@ -144,7 +136,12 @@ pub async fn record_agent_task_result(
         return Err(DomainError::BadRequest("status is invalid".to_string()));
     }
 
+    let previous_status: String = task.get("status");
+    let is_late_result = matches!(previous_status.as_str(), "timed_out");
+    let started_at: Option<i64> = task.get("started_at");
+    let task_kind: String = task.get("kind");
     let now = crate::util::now_unix_secs();
+    let duration_ms = started_at.map(|started| ((now - started) as u128).saturating_mul(1000));
     let result_json = request.result.to_string();
     let error_message = request
         .result
@@ -171,6 +168,17 @@ pub async fn record_agent_task_result(
     .bind(task_id)
     .execute(&mut *tx)
     .await?;
+
+    tracing::info!(
+        task_id = %task_id,
+        node_id = %request.node_id,
+        kind = %task_kind,
+        previous_status = %previous_status,
+        new_status = %request.status,
+        duration_ms,
+        late_result = is_late_result,
+        "agent_task_result_received"
+    );
 
     if task.get::<String, _>("kind") == "verify_model_file" {
         let payload: serde_json::Value =
@@ -418,7 +426,20 @@ pub(crate) async fn mark_timed_out_tasks(pool: &SqlitePool) -> Result<(), Domain
     .await?;
     for row in rows {
         let task_id: String = row.get("id");
+        let task_kind: String = row.get("kind");
+        let node_id: Option<String> =
+            sqlx::query_scalar("SELECT node_id FROM agent_tasks WHERE id = ?")
+                .bind(&task_id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
         mark_task_timed_out(pool, &task_id).await?;
+        tracing::warn!(
+            task_id = %task_id,
+            node_id = node_id.as_deref().unwrap_or("unknown"),
+            kind = %task_kind,
+            "agent_task_timed_out"
+        );
         if row.get::<String, _>("kind") == "verify_model_file" {
             if let Ok(payload) =
                 serde_json::from_str::<serde_json::Value>(&row.get::<String, _>("payload_json"))

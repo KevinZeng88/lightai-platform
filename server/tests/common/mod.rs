@@ -174,14 +174,37 @@ pub async fn heartbeat_node_with_managed_instances(
                         "gpus": [],
                         "collector_errors": [],
                         "collector_status": "no_collector_configured",
-                        "agent_config": {
+                        "effective_runtime_config": {
                             "config_version": 1,
+                            "source": "local",
+                            "applied_status": "local",
+                            "requires_restart_fields": [],
+                            "last_apply_error": null,
                             "heartbeat_interval_secs": 15,
                             "metrics_sample_interval_secs": 30,
                             "task_poll_interval_secs": 20,
                             "config_refresh_interval_secs": 60,
                             "command_timeout_secs": 5,
                             "environment_check_timeout_secs": 5,
+                            "allowed_model_dirs": [],
+                            "collector_timeout_secs": 5,
+                            "collector_max_output_bytes": 1048576,
+                            "logging": {
+                                "level": "info",
+                                "max_size_mb": 100,
+                                "retention_days": 14,
+                                "max_files": 20,
+                                "dir": "./logs",
+                                "file": "lightai-agent.log",
+                                "append": true
+                            },
+                            "gpu_collectors": {
+                                "root": "./collectors/gpu",
+                                "mode": "explicit",
+                                "enabled": [],
+                                "disabled": [],
+                                "env_keys": {}
+                            },
                             "last_config_updated_at": 1_700_000_000i64
                         },
                         "managed_instances": managed_instances

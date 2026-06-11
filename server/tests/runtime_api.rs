@@ -10,6 +10,159 @@ use tower::ServiceExt;
 mod common;
 use common::*;
 
+async fn report_task_result(
+    app: axum::Router,
+    node_id: &str,
+    token: &str,
+    task_id: &str,
+    status: &str,
+    result: Value,
+) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/agent/tasks/{task_id}/result"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "node_id": node_id,
+                        "status": status,
+                        "result": result
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn docker_images_are_requested_from_the_selected_agent() {
+    let app = test_app().await;
+    let registered = register_node_json(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+    let token = registered["agent_token"].as_str().unwrap();
+    heartbeat_node(app.clone(), node_id, token).await;
+
+    let uri = format!("/api/nodes/{node_id}/docker/images");
+    let request_images = request(app.clone(), "GET", &uri, None);
+    let agent = async {
+        let task = poll_agent_task(app.clone(), node_id, token).await;
+        assert_eq!(task["task"]["kind"], "list_docker_images");
+        assert_eq!(task["task"]["node_id"], node_id);
+        let task_id = task["task"]["id"].as_str().unwrap();
+        report_task_result(
+            app,
+            node_id,
+            token,
+            task_id,
+            "succeeded",
+            json!({
+                "images": [{
+                    "repository": "registry.local/qwen",
+                    "tag": "latest",
+                    "image": "registry.local/qwen:latest",
+                    "image_id": "sha256:abcdef1234567890",
+                    "short_id": "abcdef123456",
+                    "size": "12.3GB",
+                    "created": "2026-06-10",
+                    "created_since": "1 day ago",
+                    "dangling": false
+                }]
+            }),
+        )
+        .await;
+    };
+
+    let ((status, body), _) = tokio::join!(request_images, agent);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["images"][0]["image"], "registry.local/qwen:latest");
+    assert_eq!(body["images"][0]["short_id"], "abcdef123456");
+}
+
+#[tokio::test]
+async fn docker_images_report_offline_agent_without_server_error() {
+    let app = test_app().await;
+    let registered = register_node_json(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, body) = request(
+        app,
+        "GET",
+        &format!("/api/nodes/{node_id}/docker/images"),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["message"].as_str().unwrap().contains("offline"));
+}
+
+#[tokio::test]
+async fn docker_images_report_agent_failure_without_server_error() {
+    let app = test_app().await;
+    let registered = register_node_json(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+    let token = registered["agent_token"].as_str().unwrap();
+    heartbeat_node(app.clone(), node_id, token).await;
+
+    let uri = format!("/api/nodes/{node_id}/docker/images");
+    let request_images = request(app.clone(), "GET", &uri, None);
+    let agent = async {
+        let task = poll_agent_task(app.clone(), node_id, token).await;
+        let task_id = task["task"]["id"].as_str().unwrap();
+        report_task_result(
+            app,
+            node_id,
+            token,
+            task_id,
+            "failed",
+            json!({
+                "images": [],
+                "message": "Docker daemon is unavailable"
+            }),
+        )
+        .await;
+    };
+
+    let ((status, body), _) = tokio::join!(request_images, agent);
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "Docker daemon is unavailable");
+}
+
+#[tokio::test]
+async fn docker_images_timeout_returns_gateway_timeout() {
+    let app = test_app().await;
+    let registered = register_node_json(app.clone()).await;
+    let node_id = registered["node_id"].as_str().unwrap();
+    let token = registered["agent_token"].as_str().unwrap();
+    heartbeat_node(app.clone(), node_id, token).await;
+
+    let (status, body) = request(
+        app,
+        "GET",
+        &format!("/api/nodes/{node_id}/docker/images"),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(body["message"].as_str().unwrap().contains("timed out"));
+}
+
+#[tokio::test]
+async fn docker_images_unknown_node_returns_not_found() {
+    let app = test_app().await;
+    let (status, body) = request(app, "GET", "/api/nodes/missing-node/docker/images", None).await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["message"], "node not found");
+}
+
 #[tokio::test]
 async fn runtime_environments_can_be_listed_by_node_and_globally() {
     let app = test_app().await;

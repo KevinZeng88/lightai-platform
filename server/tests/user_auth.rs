@@ -779,6 +779,115 @@ async fn role_permission_matrix_is_enforced_by_effective_role() {
 }
 
 #[tokio::test]
+async fn agent_runtime_config_permissions_match_role_matrix() {
+    let (app, _pool) = test_app().await;
+    let admin_cookie = login_cookie(app.clone(), "admin", "admin-password-123").await;
+
+    for (username, role) in [("operator-config", "operator"), ("viewer-config", "viewer")] {
+        let (status, _headers, _json) = request(
+            app.clone(),
+            "POST",
+            "/api/users",
+            Some(&admin_cookie),
+            Some(json!({
+                "username": username,
+                "password": format!("{username}-password-123A"),
+                "role": role
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let operator_cookie = login_cookie(
+        app.clone(),
+        "operator-config",
+        "operator-config-password-123A",
+    )
+    .await;
+    let viewer_cookie =
+        login_cookie(app.clone(), "viewer-config", "viewer-config-password-123A").await;
+
+    let (status, _headers, registered) = request(
+        app.clone(),
+        "POST",
+        "/api/agent/register",
+        None,
+        Some(json!({
+            "name": "config-node",
+            "hostname": "config-node-host",
+            "agent_version": "0.1.0",
+            "os": "linux",
+            "arch": "x86_64"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let node_id = registered["node_id"].as_str().unwrap();
+
+    let (status, _headers, _json) = request(
+        app.clone(),
+        "PATCH",
+        &format!("/api/nodes/{node_id}/config"),
+        Some(&admin_cookie),
+        Some(json!({
+            "gpu_collectors": {
+                "env": {
+                    "metax": {
+                        "MX_SMI": "/opt/maca/bin/mx-smi"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for cookie in [&admin_cookie, &operator_cookie, &viewer_cookie] {
+        let (status, _headers, json) =
+            request(app.clone(), "GET", "/api/config/agent", Some(cookie), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!json.to_string().contains("/opt/maca/bin/mx-smi"));
+        assert_eq!(
+            json["nodes"][0]["desired_runtime_config"]["gpu_collectors"]["env"]["metax"]["MX_SMI"],
+            ""
+        );
+    }
+
+    for (cookie, expected) in [
+        (&admin_cookie, StatusCode::OK),
+        (&operator_cookie, StatusCode::OK),
+        (&viewer_cookie, StatusCode::FORBIDDEN),
+    ] {
+        let (status, _headers, _json) = request(
+            app.clone(),
+            "PATCH",
+            &format!("/api/nodes/{node_id}/config"),
+            Some(cookie),
+            Some(json!({"heartbeat_interval_secs": 20})),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+
+    for (cookie, expected) in [
+        (&admin_cookie, StatusCode::OK),
+        (&operator_cookie, StatusCode::FORBIDDEN),
+        (&viewer_cookie, StatusCode::FORBIDDEN),
+    ] {
+        let (status, _headers, _json) = request(
+            app.clone(),
+            "PATCH",
+            "/api/config/agent/global",
+            Some(cookie),
+            Some(json!({"heartbeat_interval_secs": 21})),
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
+}
+
+#[tokio::test]
 async fn control_plane_audit_records_logged_in_actor() {
     let (app, pool) = test_app().await;
     let admin_cookie = login_cookie(app.clone(), "admin", "admin-password-123").await;

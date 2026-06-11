@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 static GLOBAL_POLICY: OnceLock<Mutex<LogPolicy>> = OnceLock::new();
+static LOG_WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+pub const SERVER_SERVICE_LOG_FILE: &str = "lightai-server.log";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LogPolicy {
@@ -16,6 +19,8 @@ pub struct LogPolicy {
     pub log_retention_files: usize,
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
+    #[serde(default = "default_log_file")]
+    pub log_file: String,
 }
 
 impl Default for LogPolicy {
@@ -23,9 +28,10 @@ impl Default for LogPolicy {
         Self {
             log_dir: "logs".to_string(),
             log_level: "info".to_string(),
-            log_max_file_bytes: 10 * 1024 * 1024,
-            log_retention_files: 5,
-            log_retention_days: 7,
+            log_max_file_bytes: 100 * 1024 * 1024,
+            log_retention_files: 20,
+            log_retention_days: 14,
+            log_file: SERVER_SERVICE_LOG_FILE.to_string(),
         }
     }
 }
@@ -50,6 +56,10 @@ fn default_log_retention_days() -> u64 {
     LogPolicy::default().log_retention_days
 }
 
+fn default_log_file() -> String {
+    SERVER_SERVICE_LOG_FILE.to_string()
+}
+
 pub fn set_global(policy: LogPolicy) {
     let lock = GLOBAL_POLICY.get_or_init(|| Mutex::new(LogPolicy::default()));
     if let Ok(mut current) = lock.lock() {
@@ -67,6 +77,7 @@ pub fn global() -> LogPolicy {
 
 pub fn validate_policy(policy: &LogPolicy) -> anyhow::Result<()> {
     validate_log_dir(&policy.log_dir)?;
+    validate_log_file_name(&policy.log_file)?;
     match policy.log_level.as_str() {
         "error" | "warn" | "info" | "debug" | "trace" => {}
         _ => anyhow::bail!("log_level is invalid"),
@@ -101,6 +112,20 @@ pub fn validate_log_dir(value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn validate_log_file_name(value: &str) -> anyhow::Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed, "." | "..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || Path::new(trimmed).is_absolute()
+    {
+        anyhow::bail!("logging.file must be a safe file name without path components");
+    }
+    Ok(())
+}
+
 pub async fn append(
     policy: &LogPolicy,
     file_name: &str,
@@ -111,14 +136,13 @@ pub async fn append(
         return Ok(());
     }
     validate_policy(policy)?;
+    let _guard = LOG_WRITE_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let dir = prepare_dir(&policy.log_dir).await?;
-    let file_path = safe_log_file(&dir, file_name)?;
-    let line = format!(
-        "{} [{}] {}\n",
-        format_timestamp(),
-        level.to_ascii_uppercase(),
-        sanitize(message)
-    );
+    let file_path = safe_log_file(&dir, resolve_file_name(policy, file_name))?;
+    let line = format_main_log_line(level, "lightai_server", message);
     rotate_if_needed(&file_path, policy, line.len() as u64).await?;
     tokio::fs::OpenOptions::new()
         .create(true)
@@ -131,6 +155,17 @@ pub async fn append(
     Ok(())
 }
 
+fn format_main_log_line(level: &str, target: &str, message: &str) -> String {
+    let message = sanitize(message).replace(['\r', '\n', '\t'], " ");
+    format!(
+        "{} {:>5} {}: {}\n",
+        format_timestamp(),
+        level.to_ascii_uppercase(),
+        target,
+        message.trim()
+    )
+}
+
 pub async fn read_tail(
     policy: &LogPolicy,
     file_name: &str,
@@ -138,7 +173,7 @@ pub async fn read_tail(
 ) -> anyhow::Result<String> {
     validate_policy(policy)?;
     let dir = prepare_dir(&policy.log_dir).await?;
-    let file_path = safe_log_file(&dir, file_name)?;
+    let file_path = safe_log_file(&dir, resolve_file_name(policy, file_name))?;
     let bytes = match tokio::fs::read(&file_path).await {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -156,22 +191,177 @@ pub fn sanitize(value: &str) -> String {
             if [
                 "token",
                 "password",
+                "passwd",
                 "authorization",
+                "bearer",
                 "api key",
                 "api_key",
                 "apikey",
                 "secret",
+                "private key",
             ]
             .iter()
             .any(|needle| lower.contains(needle))
             {
-                "[redacted — sensitive log line]".to_string()
+                "[redacted sensitive log line]".to_string()
             } else {
                 line.chars().take(1000).collect()
             }
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn sanitize_summary(value: &str, max_chars: usize) -> String {
+    let sanitized = sanitize(value).replace(['\r', '\n', '\t'], " ");
+    let mut output = sanitized.chars().take(max_chars).collect::<String>();
+    if sanitized.chars().count() > max_chars {
+        output.push_str(" [truncated]");
+    }
+    output
+}
+
+#[derive(Clone)]
+pub struct MainLogWriter {
+    policy: LogPolicy,
+}
+
+pub struct BufferedLogWriter {
+    policy: LogPolicy,
+    buffer: Vec<u8>,
+}
+
+pub fn main_log_writer(policy: LogPolicy) -> MainLogWriter {
+    MainLogWriter { policy }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MainLogWriter {
+    type Writer = BufferedLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BufferedLogWriter {
+            policy: policy_with_configured_path(&self.policy),
+            buffer: Vec::new(),
+        }
+    }
+}
+
+impl std::io::Write for BufferedLogWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.buffer.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BufferedLogWriter {
+    fn drop(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let content = normalize_tracing_event(&self.buffer);
+        if !content.is_empty() {
+            let _ = append_tracing_event(&self.policy, content.as_bytes());
+        }
+    }
+}
+
+fn normalize_tracing_event(buffer: &[u8]) -> String {
+    let content = sanitize(&String::from_utf8_lossy(buffer));
+    let content = content.replace(['\r', '\n', '\t'], " ");
+    let content = content.trim();
+    if content.is_empty() {
+        String::new()
+    } else {
+        format!("{content}\n")
+    }
+}
+
+fn policy_with_configured_path(configured: &LogPolicy) -> LogPolicy {
+    let mut policy = GLOBAL_POLICY
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|policy| policy.clone()))
+        .unwrap_or_else(|| configured.clone());
+    policy.log_dir = configured.log_dir.clone();
+    policy.log_file = configured.log_file.clone();
+    policy
+}
+
+fn append_tracing_event(policy: &LogPolicy, content: &[u8]) -> std::io::Result<()> {
+    static TRACE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = TRACE_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| std::io::Error::other("tracing log lock poisoned"))?;
+    std::fs::create_dir_all(&policy.log_dir)?;
+    let path = Path::new(&policy.log_dir).join(&policy.log_file);
+    if std::fs::metadata(&path)
+        .map(|metadata| metadata.len() + content.len() as u64 > policy.log_max_file_bytes)
+        .unwrap_or(false)
+    {
+        let rotated = next_sync_rotated_path(&path);
+        std::fs::rename(&path, rotated)?;
+    }
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(content)?;
+    cleanup_sync_retention(policy)
+}
+
+fn next_sync_rotated_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("log");
+    let stamp = format_archive_timestamp();
+    let mut sequence = 0usize;
+    loop {
+        let suffix = if sequence == 0 {
+            stamp.clone()
+        } else {
+            format!("{stamp}.{sequence}")
+        };
+        let candidate = path.with_file_name(format!("{file_name}.{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        sequence += 1;
+    }
+}
+
+fn cleanup_sync_retention(policy: &LogPolicy) -> std::io::Result<()> {
+    let dir = Path::new(&policy.log_dir);
+    let prefix = format!("{}.", policy.log_file);
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            policy.log_retention_days * 86_400,
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut archives = std::fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            if modified < cutoff {
+                let _ = std::fs::remove_file(entry.path());
+                None
+            } else {
+                Some((entry.path(), modified))
+            }
+        })
+        .collect::<Vec<_>>();
+    archives.sort_by_key(|(_, modified)| *modified);
+    let excess = archives.len().saturating_sub(policy.log_retention_files);
+    for (archive, _) in archives.into_iter().take(excess) {
+        let _ = std::fs::remove_file(archive);
+    }
+    Ok(())
 }
 
 async fn prepare_dir(value: &str) -> anyhow::Result<PathBuf> {
@@ -189,13 +379,16 @@ async fn prepare_dir(value: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn safe_log_file(dir: &Path, file_name: &str) -> anyhow::Result<PathBuf> {
-    if !matches!(
-        file_name,
-        "lightai-server.log" | "lightai-agent.log" | "instance.log"
-    ) {
-        anyhow::bail!("log file is not managed by platform");
-    }
+    validate_log_file_name(file_name)?;
     Ok(dir.join(file_name))
+}
+
+fn resolve_file_name<'a>(policy: &'a LogPolicy, requested: &'a str) -> &'a str {
+    if requested == SERVER_SERVICE_LOG_FILE {
+        &policy.log_file
+    } else {
+        requested
+    }
 }
 
 async fn rotate_if_needed(
@@ -210,45 +403,69 @@ async fn rotate_if_needed(
     if current_size + incoming_bytes <= policy.log_max_file_bytes {
         return Ok(());
     }
-    for index in (1..=policy.log_retention_files).rev() {
-        let from = rotated_path(path, index);
-        let to = rotated_path(path, index + 1);
-        if tokio::fs::metadata(&from).await.is_ok() {
-            let _ = tokio::fs::rename(&from, &to).await;
-        }
-    }
     if tokio::fs::metadata(path).await.is_ok() {
-        tokio::fs::rename(path, rotated_path(path, 1)).await?;
+        tokio::fs::rename(path, timestamped_rotated_path(path).await).await?;
     }
     Ok(())
 }
 
 async fn cleanup_retention(path: &Path, policy: &LogPolicy) -> anyhow::Result<()> {
-    for index in (policy.log_retention_files + 1)..=(policy.log_retention_files + 20) {
-        let _ = tokio::fs::remove_file(rotated_path(path, index)).await;
-    }
-    if policy.log_retention_days == 0 {
-        return Ok(());
-    }
+    let mut archives = rotated_archives(path).await?;
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(
             policy.log_retention_days * 86_400,
         ))
         .unwrap_or(std::time::UNIX_EPOCH);
-    for index in 1..=(policy.log_retention_files + 20) {
-        let rotated = rotated_path(path, index);
-        if let Ok(metadata) = tokio::fs::metadata(&rotated).await {
-            if metadata.modified().unwrap_or(std::time::SystemTime::now()) < cutoff {
-                let _ = tokio::fs::remove_file(rotated).await;
-            }
+    for (archive, modified) in &archives {
+        if *modified < cutoff {
+            let _ = tokio::fs::remove_file(archive).await;
         }
+    }
+    archives = rotated_archives(path).await?;
+    archives.sort_by_key(|(_, modified)| *modified);
+    let excess = archives.len().saturating_sub(policy.log_retention_files);
+    for (archive, _) in archives.into_iter().take(excess) {
+        let _ = tokio::fs::remove_file(archive).await;
     }
     Ok(())
 }
 
-fn rotated_path(path: &Path, index: usize) -> PathBuf {
+async fn timestamped_rotated_path(path: &Path) -> PathBuf {
     let file_name = path.file_name().and_then(|v| v.to_str()).unwrap_or("log");
-    path.with_file_name(format!("{file_name}.{index}"))
+    let stamp = format_archive_timestamp();
+    let mut candidate = path.with_file_name(format!("{file_name}.{stamp}"));
+    let mut sequence = 1usize;
+    while tokio::fs::metadata(&candidate).await.is_ok() {
+        candidate = path.with_file_name(format!("{file_name}.{stamp}.{sequence}"));
+        sequence += 1;
+    }
+    candidate
+}
+
+async fn rotated_archives(path: &Path) -> anyhow::Result<Vec<(PathBuf, std::time::SystemTime)>> {
+    let Some(dir) = path.parent() else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!(
+        "{}.",
+        path.file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("log")
+    );
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    let mut archives = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            let modified = entry
+                .metadata()
+                .await?
+                .modified()
+                .unwrap_or(std::time::UNIX_EPOCH);
+            archives.push((entry.path(), modified));
+        }
+    }
+    Ok(archives)
 }
 
 fn level_enabled(configured: &str, level: &str) -> bool {
@@ -275,11 +492,20 @@ fn format_timestamp() -> String {
     let hours = time_of_day / 3600;
     let minutes = (time_of_day % 3600) / 60;
     let seconds = time_of_day % 60;
+    let micros = now.subsec_micros();
     let (year, month, day) = civil_from_days(days_since_epoch as i64);
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month, day, hours, minutes, seconds
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        year, month, day, hours, minutes, seconds, micros
     )
+}
+
+fn format_archive_timestamp() -> String {
+    format_timestamp()
+        .replace(['-', ':'], "")
+        .replace('T', "-")
+        .trim_end_matches('Z')
+        .to_string()
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
@@ -297,3 +523,124 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
 }
 
 use tokio::io::AsyncWriteExt;
+
+#[cfg(test)]
+mod tracing_writer_tests {
+    use super::*;
+    use std::io::Write;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn tracing_writer_appends_to_official_server_log() {
+        let temp = std::env::temp_dir().join(format!(
+            "lightai-server-tracing-log-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let policy = LogPolicy {
+            log_dir: temp.to_string_lossy().into_owned(),
+            log_file: "configured-server.log".to_string(),
+            ..LogPolicy::default()
+        };
+        let make_writer = main_log_writer(policy);
+        let mut writer = tracing_subscriber::fmt::MakeWriter::make_writer(&make_writer);
+
+        writer
+            .write_all(b"api request failed path=/api/test status=500\n")
+            .unwrap();
+        drop(writer);
+
+        let content = std::fs::read_to_string(temp.join("configured-server.log")).unwrap();
+        assert!(content.contains("path=/api/test"));
+        assert!(content.contains("status=500"));
+        assert!(!temp.join("lightai-server.log").exists());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn tracing_events_each_occupy_exactly_one_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = LogPolicy {
+            log_dir: temp.path().to_string_lossy().into_owned(),
+            log_file: "configured-server.log".to_string(),
+            ..LogPolicy::default()
+        };
+        let make_writer = main_log_writer(policy);
+
+        let mut first = tracing_subscriber::fmt::MakeWriter::make_writer(&make_writer);
+        first
+            .write_all(b"WARN first_event detail=first line\ncontinued\n")
+            .unwrap();
+        drop(first);
+        let mut second = tracing_subscriber::fmt::MakeWriter::make_writer(&make_writer);
+        second.write_all(b"ERROR second_event\n").unwrap();
+        drop(second);
+
+        let content = std::fs::read_to_string(temp.path().join("configured-server.log")).unwrap();
+        let lines = content.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "log content:\n{content}");
+        assert!(lines[0].contains("first_event"));
+        assert!(lines[0].contains("continued"));
+        assert!(lines[1].contains("second_event"));
+    }
+
+    #[tokio::test]
+    async fn compatibility_append_uses_tracing_style_single_line_format() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = LogPolicy {
+            log_dir: temp.path().to_string_lossy().into_owned(),
+            log_file: "configured-server.log".to_string(),
+            ..LogPolicy::default()
+        };
+
+        append(
+            &policy,
+            SERVER_SERVICE_LOG_FILE,
+            "info",
+            "server_start\napi_path=/api/test",
+        )
+        .await
+        .unwrap();
+
+        let content = std::fs::read_to_string(temp.path().join("configured-server.log")).unwrap();
+        assert_eq!(content.lines().count(), 1);
+        assert!(content.contains(" INFO lightai_server: server_start"));
+        assert!(!content.contains("[INFO]"));
+        assert!(!content.trim_end().contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn main_log_mixes_no_formats_or_multiline_events() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy = LogPolicy {
+            log_dir: temp.path().to_string_lossy().into_owned(),
+            log_file: "configured-server.log".to_string(),
+            ..LogPolicy::default()
+        };
+        append(
+            &policy,
+            SERVER_SERVICE_LOG_FILE,
+            "info",
+            "server_start service=server",
+        )
+        .await
+        .unwrap();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(main_log_writer(policy.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("db_open_success");
+            tracing::error!(path = %"/api/test\ncontinued", status = 500, "api_request_failed");
+        });
+
+        let content = std::fs::read_to_string(temp.path().join("configured-server.log")).unwrap();
+        let lines = content.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "log content:\n{content}");
+        assert!(lines.iter().all(|line| !line.contains("[INFO]")));
+        assert!(lines.iter().all(|line| !line.starts_with("  ")));
+        assert!(!content.contains("\ncontinued"));
+    }
+}

@@ -1,4 +1,5 @@
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
@@ -19,6 +20,7 @@ pub struct ScriptOutput {
     pub stderr: String,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub duration_ms: u128,
 }
 
 /// Execute a script from memory (already validated).
@@ -36,19 +38,41 @@ pub async fn execute_script(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> ScriptOutput {
+    execute_script_with_env(
+        script_bytes,
+        timeout_secs,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        None,
+    )
+    .await
+}
+
+pub async fn execute_script_with_env(
+    script_bytes: &[u8],
+    timeout_secs: u64,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    env: Option<&BTreeMap<String, String>>,
+) -> ScriptOutput {
+    let started = std::time::Instant::now();
     let result = timeout(
         Duration::from_secs(timeout_secs),
-        run_script(script_bytes, max_stdout_bytes, max_stderr_bytes),
+        run_script(script_bytes, max_stdout_bytes, max_stderr_bytes, env),
     )
     .await;
 
     match result {
-        Ok(output) => output,
+        Ok(mut output) => {
+            output.duration_ms = started.elapsed().as_millis();
+            output
+        }
         Err(_elapsed) => ScriptOutput {
             stdout: String::new(),
             stderr: "collector script timed out".to_string(),
             exit_code: None,
             timed_out: true,
+            duration_ms: started.elapsed().as_millis(),
         },
     }
 }
@@ -57,8 +81,10 @@ async fn run_script(
     script_bytes: &[u8],
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
+    env: Option<&BTreeMap<String, String>>,
 ) -> ScriptOutput {
-    let mut child = match Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .arg("-s")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -71,9 +97,12 @@ async fn run_script(
         .env("HOME", "/tmp")
         .env("USER", "lightai")
         .current_dir("/tmp")
-        .kill_on_drop(true)
-        .spawn()
-    {
+        .kill_on_drop(true);
+    if let Some(env) = env {
+        command.envs(env);
+    }
+
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
             return ScriptOutput {
@@ -81,6 +110,7 @@ async fn run_script(
                 stderr: format!("failed to spawn collector script: {e}"),
                 exit_code: None,
                 timed_out: false,
+                duration_ms: 0,
             };
         }
     };
@@ -95,6 +125,7 @@ async fn run_script(
                 stderr: "failed to write script to stdin".to_string(),
                 exit_code: None,
                 timed_out: false,
+                duration_ms: 0,
             };
         }
     }
@@ -107,6 +138,7 @@ async fn run_script(
                 stderr: format!("failed to wait for collector script: {e}"),
                 exit_code: None,
                 timed_out: false,
+                duration_ms: 0,
             };
         }
     };
@@ -125,6 +157,7 @@ async fn run_script(
         stderr,
         exit_code: output.status.code(),
         timed_out: false,
+        duration_ms: 0,
     }
 }
 

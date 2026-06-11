@@ -4,6 +4,7 @@
 /// subdirectory containing shell scripts that write marker files on execution.
 use lightai_agent::collector::registry::RegistryEntry;
 use lightai_agent::gpu;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 struct TmpCollector {
@@ -86,6 +87,7 @@ fn make_config(tc: &TmpCollector, registry: Vec<RegistryEntry>) -> gpu::Collecto
         collector_mode: "explicit".to_string(),
         collector_enabled: vec!["test-coll".to_string()],
         collector_disabled: vec![],
+        collector_env: BTreeMap::new(),
         collector_registry: registry,
         collector_timeout_secs: 5,
         collector_max_output_bytes: 1024 * 1024,
@@ -146,6 +148,38 @@ async fn disabled_in_registry_not_executed() {
         has_error(&errors, "disabled in Server registry"),
         "{errors:?}"
     );
+}
+
+#[tokio::test]
+async fn disabled_in_agent_config_is_skipped_without_collector_error() {
+    let tc = tmp_collector("agent-disabled", "test-coll", "1.0.0");
+    let (dm, mm) = markers(&tc);
+    let entry = registry_entry("test-coll", "1.0.0", &tc, true);
+    let mut config = make_config(&tc, vec![entry]);
+    config.collector_disabled = vec!["test-coll".to_string()];
+
+    let (gpus, errors) = gpu::collect_gpus(&config).await;
+
+    assert!(gpus.is_empty());
+    assert!(!dm.exists());
+    assert!(!mm.exists());
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn explicit_mode_skips_collectors_not_in_enabled_without_error() {
+    let tc = tmp_collector("not-listed", "test-coll", "1.0.0");
+    let (dm, mm) = markers(&tc);
+    let entry = registry_entry("test-coll", "1.0.0", &tc, true);
+    let mut config = make_config(&tc, vec![entry]);
+    config.collector_enabled = vec!["other-coll".to_string()];
+
+    let (gpus, errors) = gpu::collect_gpus(&config).await;
+
+    assert!(gpus.is_empty());
+    assert!(!dm.exists());
+    assert!(!mm.exists());
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[tokio::test]
@@ -214,6 +248,7 @@ async fn no_collector_root_executes_no_collectors() {
         collector_mode: "explicit".to_string(),
         collector_enabled: vec![],
         collector_disabled: vec![],
+        collector_env: BTreeMap::new(),
         collector_registry: vec![],
         collector_timeout_secs: 5,
         collector_max_output_bytes: 1024 * 1024,
@@ -224,6 +259,38 @@ async fn no_collector_root_executes_no_collectors() {
         has_error(&errors, "collector root is not configured"),
         "{errors:?}"
     );
+}
+
+#[tokio::test]
+async fn collector_env_is_scoped_to_matching_collector_id() {
+    let tc = tmp_collector("env-scoped", "test-coll", "1.0.0");
+    let discover = tc.dir.join("discover.sh");
+    let metrics = tc.dir.join("metrics.sh");
+    std::fs::write(
+        &discover,
+        "#!/bin/sh\n[ \"${VISIBLE:-}\" = yes ] || exit 8\n[ -z \"${OTHER_ONLY:-}\" ] || exit 9\nprintf 'STATUS\\t1\\tok\\ttest\\ttest-coll\\t\\n'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &metrics,
+        "#!/bin/sh\n[ \"${VISIBLE:-}\" = yes ] || exit 8\n[ -z \"${OTHER_ONLY:-}\" ] || exit 9\nprintf 'STATUS\\t1\\tok\\ttest\\ttest-coll\\t\\n'\n",
+    )
+    .unwrap();
+
+    let entry = registry_entry("test-coll", "1.0.0", &tc, true);
+    let mut config = make_config(&tc, vec![entry]);
+    config.collector_env.insert(
+        "test-coll".to_string(),
+        BTreeMap::from([("VISIBLE".to_string(), "yes".to_string())]),
+    );
+    config.collector_env.insert(
+        "other-coll".to_string(),
+        BTreeMap::from([("OTHER_ONLY".to_string(), "leaked".to_string())]),
+    );
+
+    let (_gpus, errors) = gpu::collect_gpus(&config).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ use tokio::time::{timeout, Duration};
 
 use super::result::{instance_failure, instance_failure_with_details, ModelInstanceTaskResult};
 use crate::managed_process::ManagedProcessRecord;
-use crate::platform_log::{self, LogPolicy, AGENT_SERVICE_LOG_FILE};
+use crate::platform_log::{self, AGENT_SERVICE_LOG_FILE};
 
 const DOCKER_RUN_TIMEOUT_SECS: u64 = 60;
 const DOCKER_STOP_TIMEOUT_SECS: u64 = 30;
@@ -440,7 +440,7 @@ pub(crate) async fn start_docker_container(
         Ok(args) => args,
         Err(message) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "error",
                 &format!("Docker start arg build failed instance_id={instance_id}: {message}"),
@@ -472,7 +472,7 @@ pub(crate) async fn start_docker_container(
         .collect();
 
     let _ = platform_log::append(
-        &LogPolicy::default(),
+        &platform_log::global(),
         AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
@@ -495,7 +495,7 @@ pub(crate) async fn start_docker_container(
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "error",
                 &format!(
@@ -511,7 +511,7 @@ pub(crate) async fn start_docker_container(
         }
         Err(_) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "error",
                 &format!(
@@ -539,12 +539,18 @@ pub(crate) async fn start_docker_container(
             .take(300)
             .collect::<String>();
         let stderr_summary: String = stderr_text.chars().take(4096).collect();
+        let exit_status = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_string());
         let _ = platform_log::append(
-            &LogPolicy::default(),
+            &platform_log::global(),
             AGENT_SERVICE_LOG_FILE,
             "error",
             &format!(
-                "Docker run failed instance_id={instance_id} container_name={container_name} detail={detail} command_summary={command_summary}"
+                "Docker run failed instance_id={instance_id} container_name={container_name} command_summary={command_summary} exit_status={exit_status} stderr_summary={}",
+                platform_log::sanitize_summary(&stderr_summary, 1000)
             ),
         )
         .await;
@@ -558,7 +564,7 @@ pub(crate) async fn start_docker_container(
     let container_id = stdout_text.trim().to_string();
 
     let _ = platform_log::append(
-        &LogPolicy::default(),
+        &platform_log::global(),
         AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
@@ -620,7 +626,7 @@ pub(crate) async fn stop_docker_container(record: &ManagedProcessRecord) -> Resu
     let instance_id = record.instance_id.as_str();
 
     let _ = platform_log::append(
-        &LogPolicy::default(),
+        &platform_log::global(),
         AGENT_SERVICE_LOG_FILE,
         "info",
         &format!("Docker stop starting instance_id={instance_id} container_ref={container_ref}"),
@@ -641,7 +647,7 @@ pub(crate) async fn stop_docker_container(record: &ManagedProcessRecord) -> Resu
         Ok(Ok(output)) => output,
         Ok(Err(e)) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "error",
                 &format!(
@@ -653,7 +659,7 @@ pub(crate) async fn stop_docker_container(record: &ManagedProcessRecord) -> Resu
         }
         Err(_) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "error",
                 &format!(
@@ -668,7 +674,7 @@ pub(crate) async fn stop_docker_container(record: &ManagedProcessRecord) -> Resu
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let _ = platform_log::append(
-            &LogPolicy::default(),
+            &platform_log::global(),
             AGENT_SERVICE_LOG_FILE,
             "error",
             &format!(
@@ -681,7 +687,7 @@ pub(crate) async fn stop_docker_container(record: &ManagedProcessRecord) -> Resu
     }
 
     let _ = platform_log::append(
-        &LogPolicy::default(),
+        &platform_log::global(),
         AGENT_SERVICE_LOG_FILE,
         "info",
         &format!(
@@ -805,7 +811,7 @@ pub(crate) async fn check_docker_record(
     match inspect_docker_container(container_ref).await {
         Ok(status) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "debug",
                 &format!(
@@ -821,7 +827,7 @@ pub(crate) async fn check_docker_record(
         }
         Err(error) => {
             let _ = platform_log::append(
-                &LogPolicy::default(),
+                &platform_log::global(),
                 AGENT_SERVICE_LOG_FILE,
                 "warn",
                 &format!(

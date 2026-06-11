@@ -41,6 +41,31 @@ ttl_secs = 43200
 }
 
 #[test]
+fn server_logging_file_defaults_and_validates_safe_basename() {
+    assert_eq!(Config::default().log_file, "lightai-server.log");
+
+    let path = unique_temp_path("server-log-file.toml");
+    fs::write(&path, "[logging]\nfile = \"server-debug.log\"\n").unwrap();
+    assert_eq!(
+        Config::from_file(&path).unwrap().log_file,
+        "server-debug.log"
+    );
+
+    for invalid in [
+        "",
+        "../server.log",
+        "/tmp/server.log",
+        "logs/server.log",
+        "..",
+    ] {
+        fs::write(&path, format!("[logging]\nfile = {invalid:?}\n")).unwrap();
+        let error = Config::from_file(&path).unwrap_err().to_string();
+        assert!(error.contains("logging.file"), "{invalid}: {error}");
+    }
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn initial_admin_password_config_is_rejected() {
     let path = unique_temp_path("server-initial-admin-password.toml");
     fs::write(
@@ -84,6 +109,7 @@ async fn server_platform_log_uses_controlled_files_and_filters_sensitive_lines()
         log_max_file_bytes: 1024,
         log_retention_files: 2,
         log_retention_days: 7,
+        log_file: "lightai-server.log".to_string(),
     };
 
     platform_log::append(&policy, "lightai-server.log", "info", "normal log")

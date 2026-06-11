@@ -94,7 +94,39 @@
       <!-- Docker fields -->
       <template v-if="form.deploy_type === 'docker'">
         <el-form-item label="Docker 镜像" required>
-          <el-input v-model="dockerRt.image" placeholder="例如：vllm/vllm-openai:latest" />
+          <div style="width: 100%">
+            <el-select
+              v-model="dockerRt.image"
+              filterable
+              allow-create
+              default-first-option
+              clearable
+              :loading="dockerImagesLoading"
+              :placeholder="dockerImagePlaceholder"
+              :no-data-text="dockerImageNoDataText"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="image in dockerImages"
+                :key="`${image.image_id}:${image.image}`"
+                :label="image.image"
+                :value="image.image"
+              >
+                <div style="display:flex;justify-content:space-between;gap:16px">
+                  <span>{{ image.image }}</span>
+                  <span class="muted">
+                    {{ image.short_id }} · {{ image.size }} · {{ image.created_since || image.created }}
+                  </span>
+                </div>
+              </el-option>
+            </el-select>
+            <div v-if="dockerImagesError" class="muted" style="margin-top:6px">
+              {{ dockerImagesError }}
+            </div>
+            <div v-else-if="!form.node_id" class="muted" style="margin-top:6px">
+              请先选择节点；仍可手工输入镜像名。
+            </div>
+          </div>
         </el-form-item>
         <el-form-item label="容器内服务端口">
           <el-input-number v-model="dockerRt.container_port" :min="1" :max="65535" />
@@ -210,17 +242,24 @@ defineProps<{ role: string }>()
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import { ElNotification } from 'element-plus/es/components/notification/index'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   checkRuntimeEnvironment,
   createRuntimeEnvironment,
   deleteRuntimeEnvironment,
   fetchModelInstances,
+  fetchNodeDockerImages,
   fetchNodes,
   fetchRuntimeEnvironments,
   updateRuntimeEnvironment
 } from '../api'
-import type { ModelInstance, NodeStatus, RuntimeEnvironment } from '../types'
+import type { DockerImage, ModelInstance, NodeStatus, RuntimeEnvironment } from '../types'
+import {
+  beginDockerImageDiscovery,
+  isCurrentDockerImageRequest,
+  shouldLoadDockerImages,
+  visibleDockerImages,
+} from '../utils/dockerImages'
 import {
   assembleDockerRuntimeParams,
   defaultDockerRuntimeFields,
@@ -236,6 +275,10 @@ const loading = ref(false)
 const error = ref('')
 const dialogVisible = ref(false)
 const editingId = ref('')
+const dockerImages = ref<DockerImage[]>([])
+const dockerImagesLoading = ref(false)
+const dockerImagesError = ref('')
+const dockerImageRequestId = ref(0)
 const form = ref({
   node_id: '',
   name: '',
@@ -286,6 +329,14 @@ const deployTypeOptions = computed(() => {
 })
 
 const isLegacyScriptRuntime = computed(() => Boolean(editingId.value) && form.value.deploy_type === 'script')
+const dockerImagePlaceholder = computed(() =>
+  form.value.node_id ? '选择节点本地镜像或手工输入' : '请先选择节点，或手工输入镜像名'
+)
+const dockerImageNoDataText = computed(() => {
+  if (!form.value.node_id) return '请先选择节点'
+  if (dockerImagesError.value) return '镜像列表获取失败，可手工输入'
+  return '该节点未发现可选择的 Docker 镜像'
+})
 
 const currentRuntimeParamsJson = computed(() => {
   if (form.value.deploy_type === 'docker') {
@@ -314,6 +365,53 @@ const currentRuntimeParamsJson = computed(() => {
 
 function emptyToNull(value: string) {
   return value.trim() ? value.trim() : null
+}
+
+async function loadDockerImages() {
+  const next = beginDockerImageDiscovery(
+    {
+      nodeId: form.value.node_id,
+      image: dockerRt.image,
+      images: dockerImages.value,
+      error: dockerImagesError.value,
+      requestId: dockerImageRequestId.value,
+    },
+    form.value.node_id,
+  )
+  dockerImageRequestId.value = next.requestId
+  dockerImages.value = next.images
+  dockerImagesError.value = next.error
+  dockerImagesLoading.value = false
+
+  if (!dialogVisible.value || !shouldLoadDockerImages(form.value.deploy_type, form.value.node_id)) {
+    return
+  }
+
+  const request = { nodeId: form.value.node_id, requestId: next.requestId }
+  dockerImagesLoading.value = true
+  try {
+    const response = await fetchNodeDockerImages(request.nodeId)
+    if (isCurrentDockerImageRequest(request, {
+      nodeId: form.value.node_id,
+      requestId: dockerImageRequestId.value,
+    })) {
+      dockerImages.value = visibleDockerImages(response.images)
+    }
+  } catch {
+    if (isCurrentDockerImageRequest(request, {
+      nodeId: form.value.node_id,
+      requestId: dockerImageRequestId.value,
+    })) {
+      dockerImagesError.value = '无法获取该节点镜像列表，可继续手工输入镜像名。'
+    }
+  } finally {
+    if (isCurrentDockerImageRequest(request, {
+      nodeId: form.value.node_id,
+      requestId: dockerImageRequestId.value,
+    })) {
+      dockerImagesLoading.value = false
+    }
+  }
 }
 
 async function loadData() {
@@ -554,5 +652,9 @@ function toBusinessMessage(err: unknown) {
 }
 
 onMounted(loadData)
+watch(
+  [dialogVisible, () => form.value.node_id, () => form.value.deploy_type],
+  loadDockerImages,
+)
 defineExpose({ refresh: loadData })
 </script>

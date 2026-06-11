@@ -199,6 +199,7 @@ async fn platform_log_rotates_and_sanitizes_sensitive_lines() {
         log_max_file_bytes: 80,
         log_retention_files: 2,
         log_retention_days: 7,
+        log_file: "lightai-agent.log".to_string(),
     };
 
     platform_log::append(&policy, "lightai-agent.log", "info", "first line")
@@ -221,10 +222,54 @@ async fn platform_log_rotates_and_sanitizes_sensitive_lines() {
         .unwrap();
     assert!(!content.contains("password=secret"));
     assert!(content.contains("third line"));
-    assert!(log_dir.join("lightai-agent.log.1").exists());
+    let archives = fs::read_dir(&log_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("lightai-agent.log.20"))
+        .collect::<Vec<_>>();
+    assert!(
+        (1..=policy.log_retention_files).contains(&archives.len()),
+        "expected retained timestamped archives"
+    );
 
     let _ = fs::remove_file(log_dir.join("lightai-agent.log"));
-    let _ = fs::remove_file(log_dir.join("lightai-agent.log.1"));
+    for archive in archives {
+        let _ = fs::remove_file(log_dir.join(archive));
+    }
+    let _ = fs::remove_dir(log_dir);
+}
+
+#[tokio::test]
+async fn configured_agent_log_file_does_not_create_default_log_file() {
+    let log_dir = unique_temp_path("agent-custom-platform-log");
+    let policy = LogPolicy {
+        log_dir: log_dir.to_string_lossy().to_string(),
+        log_file: "agent-debug.log".to_string(),
+        ..LogPolicy::default()
+    };
+
+    platform_log::append(
+        &policy,
+        "lightai-agent.log",
+        "info",
+        "registered and exiting",
+    )
+    .await
+    .unwrap();
+
+    assert!(log_dir.join("agent-debug.log").exists());
+    assert!(!log_dir.join("lightai-agent.log").exists());
+
+    let content = lightai_agent::tasks::read_agent_service_log(
+        &policy,
+        &serde_json::json!({"log_type": "agent_service", "max_bytes": 4096}),
+    )
+    .await
+    .unwrap();
+    assert!(content.contains("registered and exiting"));
+
+    let _ = fs::remove_file(log_dir.join("agent-debug.log"));
     let _ = fs::remove_dir(log_dir);
 }
 

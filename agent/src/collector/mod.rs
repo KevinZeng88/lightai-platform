@@ -4,6 +4,7 @@ pub mod manifest;
 pub mod registry;
 pub mod tsv;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use manifest::CollectorManifest;
@@ -25,6 +26,7 @@ pub struct CollectorConfig {
     pub mode: CollectorMode,
     pub enabled: Vec<String>,
     pub disabled: Vec<String>,
+    pub env: BTreeMap<String, BTreeMap<String, String>>,
     pub timeout_secs: u64,
     pub max_output_bytes: usize,
 }
@@ -36,6 +38,7 @@ impl Default for CollectorConfig {
             mode: CollectorMode::Explicit,
             enabled: Vec::new(),
             disabled: Vec::new(),
+            env: BTreeMap::new(),
             timeout_secs: 5,
             max_output_bytes: 1024 * 1024,
         }
